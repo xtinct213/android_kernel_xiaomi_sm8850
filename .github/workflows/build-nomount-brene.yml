@@ -1,4 +1,4 @@
-name: Build SM8850 (Latest BakaSU + SuSFS v2.4.0 + BRENE + NoMount + Manager APK)
+name: Build SM8850 (Latest BakaSU + Latest SuSFS + BBG + BRENE + NoMount + Manager APK)
 
 on:
   workflow_dispatch:
@@ -31,34 +31,90 @@ jobs:
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Upgrade to SuSFS v2.4.0 + NoMount + XtinctionKernel
+      - name: Clone CI Center & Dynamically Upgrade SuSFS + Hide adbroot + NoMount + XtinctionKernel
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
-          # 1. Fetch latest SuSFS v2.4.0 commit from simonpunk/susfs4ksu (gki-android16-6.12)
+          # 1. Fetch latest SuSFS commit from simonpunk/susfs4ksu (gki-android16-6.12)
           git clone -b gki-android16-6.12 https://gitlab.com/simonpunk/susfs4ksu.git susfs_latest
-          cd susfs_latest
-          SUSFS_V24_SHA=$(git rev-parse HEAD)
-          echo "Upgrading SuSFS from c6788e2 to latest v2.4.0 commit: ${SUSFS_V24_SHA}"
-          cd ..
+          SUSFS_LATEST_SHA=$(git -C susfs_latest rev-parse HEAD)
 
-          # 2. Update ONLY the SuSFS commit hash and branding strings in ci_center
-          #    (Do NOT strip -dirty here so kokuban_ci_core's setlocalversion patcher stays intact)
-          find ci_center -type f \( -name "*.json" -o -name "*.rs" -o -name "*.toml" -o -name "*.sh" \) -exec sed -i \
-            -e "s/c6788e2a21dc717beb7dd3a36b729b58bc909927/${SUSFS_V24_SHA}/g" \
-            -e 's/Kokuban-SilverWolf/XtinctionKernel/g' \
-            -e 's/KokubanKernel@BakaSU/XtinctionKernel/g' \
-            -e 's/KokubanKernel/XtinctionKernel/g' {} + || true
+          # 2 & 3. Dynamically detect pinned SuSFS SHA in ci_center, swap to latest HEAD,
+          #        apply XtinctionKernel branding (without touching -dirty in ci_center),
+          #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
+          #        and hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c
+          SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" python3 - << 'PYEOF'
+          import json, os, pathlib, re, subprocess
 
-          # 3. Update mi17_sm8850.patch IN-PLACE for SuSFS v2.4.0 (splitting by '^--- a/' so all 27 files are kept)
-          python3 - << 'PYEOF'
-          import re, subprocess
+          latest_sha = os.environ["SUSFS_LATEST_SHA"]
+          ci_root = pathlib.Path("ci_center")
+          projects_path = ci_root / "configs" / "projects.json"
 
-          old_sha = "c6788e2a21dc717beb7dd3a36b729b58bc909927"
-          patch_rel = "kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
+          def is_susfs_commit(sha):
+              if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+                  return False
+              res = subprocess.run(
+                  ["git", "-C", "susfs_latest", "cat-file", "-t", sha],
+                  capture_output=True, text=True
+              )
+              return res.returncode == 0 and res.stdout.strip() == "commit"
 
-          old_p = subprocess.check_output(["git", "-C", "susfs_latest", "show", f"{old_sha}:{patch_rel}"], text=True, errors="replace")
-          new_p = subprocess.check_output(["git", "-C", "susfs_latest", "show", f"HEAD:{patch_rel}"], text=True, errors="replace")
+          def collect_susfs_revs(obj, in_susfs=False):
+              revs = []
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      kl = k.lower()
+                      if in_susfs and kl in ("revision", "rev", "commit", "sha", "ref") and isinstance(v, str):
+                          revs.append(v.strip())
+                      else:
+                          revs.extend(collect_susfs_revs(v, in_susfs or ("susfs" in kl)))
+              elif isinstance(obj, list):
+                  for item in obj:
+                      revs.extend(collect_susfs_revs(item, in_susfs))
+              return revs
+
+          old_sha = None
+          if projects_path.exists():
+              try:
+                  data = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
+                  mi17_node = data.get("mi17_sm8850") or (data.get("projects") or {}).get("mi17_sm8850")
+                  candidates = collect_susfs_revs(mi17_node) if mi17_node else []
+                  candidates += collect_susfs_revs(data)
+                  for c in candidates:
+                      if is_susfs_commit(c):
+                          old_sha = c
+                          break
+              except Exception as e:
+                  print(f"Warning: could not parse projects.json ({e}), falling back to SHA scan")
+
+          if not old_sha:
+              seen = set()
+              for p in ci_root.rglob("*"):
+                  if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
+                      text = p.read_text(encoding="utf-8", errors="replace")
+                      for m in re.findall(r"\b[0-9a-f]{40}\b", text):
+                          if m not in seen:
+                              seen.add(m)
+                              if is_susfs_commit(m):
+                                  old_sha = m
+                                  break
+                  if old_sha:
+                      break
+
+          print(f"Detected pinned SuSFS commit in ci_center: {old_sha or 'NONE'}")
+          print(f"Target latest SuSFS commit (gki-android16-6.12): {latest_sha}")
+
+          for p in ci_root.rglob("*"):
+              if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
+                  orig = p.read_text(encoding="utf-8", errors="replace")
+                  updated = orig
+                  if old_sha and old_sha != latest_sha:
+                      updated = re.sub(rf"\b{re.escape(old_sha)}\b", latest_sha, updated)
+                  updated = updated.replace("Kokuban-SilverWolf", "XtinctionKernel")
+                  updated = updated.replace("KokubanKernel@BakaSU", "XtinctionKernel")
+                  updated = updated.replace("KokubanKernel", "XtinctionKernel")
+                  if updated != orig:
+                      p.write_text(updated, encoding="utf-8")
 
           def parse_uni_blocks(text):
               cleaned = []
@@ -80,33 +136,174 @@ jobs:
                       blocks.append([fname, part])
               return blocks
 
-          old_map = dict(parse_uni_blocks(old_p))
-          new_map = dict(parse_uni_blocks(new_p))
+          def split_hunks(block):
+              parts = re.split(r"(?=^@@ )", block, flags=re.MULTILINE)
+              header = parts[0]
+              hunks = []
+              for h in parts[1:]:
+                  m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)\n", h)
+                  if m:
+                      old_s = int(m.group(1))
+                      old_l_str = m.group(2)
+                      old_l = int(old_l_str) if old_l_str is not None else 1
+                      new_l_str = m.group(4)
+                      new_l = int(new_l_str) if new_l_str is not None else 1
+                      tail = m.group(5)
+                      body = h[m.end():]
+                      hunks.append({
+                          "old_s": old_s, "old_l": old_l, "old_l_str": old_l_str,
+                          "new_l": new_l, "new_l_str": new_l_str, "tail": tail, "body": body, "raw": h
+                      })
+              return header, hunks
 
-          with open("ci_center/configs/susfs/mi17_sm8850.patch", "r", encoding="utf-8", errors="replace") as f:
-              mi17_text = f.read()
+          def merge_sys_c_priority_hunks(base_block, new_block, repo_dir):
+              if not new_block:
+                  return base_block
+              if "PRIORITY_UID_FILTER" in base_block:
+                  print("kernel/sys.c already contains PRIORITY_UID_FILTER hunk")
+                  return base_block
+              base_hdr, base_hunks = split_hunks(base_block)
+              new_hdr, new_hunks = split_hunks(new_block)
+              added = []
+              for nh in new_hunks:
+                  if "PRIORITY_UID_FILTER" not in nh["raw"] and "getpriority" not in nh["raw"]:
+                      continue
+                  # Ensure no overlap with existing mi17_sm8850 kernel/sys.c hunks
+                  overlaps = any(
+                      not (nh["old_s"] + nh["old_l"] <= bh["old_s"] or bh["old_s"] + bh["old_l"] <= nh["old_s"])
+                      for bh in base_hunks
+                  )
+                  if overlaps:
+                      print("Warning: skipped overlapping kernel/sys.c PRIORITY_UID_FILTER hunk")
+                      continue
+                  single_diff = new_hdr + nh["raw"]
+                  res = subprocess.run(
+                      ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward"],
+                      input=single_diff.encode(), capture_output=True
+                  )
+                  if res.returncode == 0:
+                      added.append(nh)
+                      print(f"Merged SuSFS PRIORITY_UID_FILTER/getpriority hunk into kernel/sys.c at line {nh['old_s']}")
+                  else:
+                      print(f"Warning: kernel/sys.c getpriority hunk dry-run failed; keeping baseline kernel/sys.c")
+              if not added:
+                  return base_block
+              all_hunks = sorted(base_hunks + added, key=lambda x: x["old_s"])
+              out = [base_hdr]
+              cum_delta = 0
+              for h in all_hunks:
+                  new_s = h["old_s"] + cum_delta
+                  old_part = f"-{h['old_s']},{h['old_l']}" if h["old_l_str"] is not None else f"-{h['old_s']}"
+                  new_part = f"+{new_s},{h['new_l']}" if h["new_l_str"] is not None else f"+{new_s}"
+                  out.append(f"@@ {old_part} {new_part} @@{h['tail']}\n{h['body']}")
+                  cum_delta += (h["new_l"] - h["old_l"])
+              return "".join(out)
 
-          mi17_blocks = parse_uni_blocks(mi17_text)
+          def patch_services_hide_adbroot(services_path):
+              src = services_path.read_text(encoding="utf-8", errors="replace")
+              if '"adbroot"' in src:
+                  print("security/selinux/ss/services.c already hides adbroot")
+                  return
+              for inc in ("#include <linux/cred.h>", "#include <linux/preempt.h>"):
+                  if inc not in src:
+                      src = src.replace("#include <linux/kernel.h>\n", f"#include <linux/kernel.h>\n{inc}\n", 1)
+              m_fn = re.search(r"static\s+int\s+string_to_context_struct\s*\([^)]*\)\s*\{", src)
+              assert m_fn, "Could not locate string_to_context_struct() in security/selinux/ss/services.c"
+              fn_start = m_fn.start()
+              fn_end = src.find("\n}\n", fn_start)
+              assert fn_end != -1, "Could not find end of string_to_context_struct()"
+              fn_body = src[fn_start:fn_end]
+              pat = re.compile(
+                  r"(?P<stmt>(?P<var>\w+)\s*=\s*(?:symtab_search|hashtab_search)\([^,\n]*p_types[^,\n]*,\s*(?P<name>\w+)\s*\);\s*\n(?P<indent>[ \t]*)if\s*\(\s*!(?P=var)\s*\)[ \t]*\n[ \t]*goto\s+out;)"
+              )
+              m_type = pat.search(fn_body)
+              assert m_type, "Could not locate p_types lookup inside string_to_context_struct()"
+              indent = m_type.group("indent")
+              tname = m_type.group("name")
+              inject = (
+                  f"{m_type.group('stmt')}\n"
+                  f"{indent}if (unlikely(in_task() && current_uid().val >= 10000 && !strcmp({tname}, \"adbroot\")))\n"
+                  f"{indent}\tgoto out;"
+              )
+              new_fn = fn_body[:m_type.start()] + inject + fn_body[m_type.end():]
+              services_path.write_text(src[:fn_start] + new_fn + src[fn_end:], encoding="utf-8")
+              print("Patched security/selinux/ss/services.c to hide adbroot from app UIDs (>= 10000)")
+
+          patch_rel = "kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
+          old_map, new_map = {}, {}
+          try:
+              new_p = subprocess.check_output(
+                  ["git", "-C", "susfs_latest", "show", f"HEAD:{patch_rel}"],
+                  text=True, errors="replace"
+              )
+              new_map = dict(parse_uni_blocks(new_p))
+              if old_sha and old_sha != latest_sha:
+                  old_p = subprocess.check_output(
+                      ["git", "-C", "susfs_latest", "show", f"{old_sha}:{patch_rel}"],
+                      text=True, errors="replace"
+                  )
+                  old_map = dict(parse_uni_blocks(old_p))
+          except subprocess.CalledProcessError as e:
+              print(f"Warning: could not read {patch_rel} ({e}); keeping existing mi17_sm8850.patch hunks")
+
+          mi17_patch = ci_root / "configs" / "susfs" / "mi17_sm8850.patch"
+          mi17_blocks = parse_uni_blocks(mi17_patch.read_text(encoding="utf-8", errors="replace"))
           print(f"Parsed {len(mi17_blocks)} file blocks from mi17_sm8850.patch")
           assert len(mi17_blocks) >= 25, f"Expected >=25 blocks, got {len(mi17_blocks)}"
 
-          # Apply ONLY the SuSFS fs/Makefile block to kernel_prep now, and remove it from mi17_blocks
-          # so git diff at the end emits a single combined (SuSFS + NoMount) diff for fs/Makefile
+          hook_files = {"fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c"}
+
           kept_blocks = []
+          existing_fnames = set()
+          services_handled = False
           for fname, block in mi17_blocks:
+              existing_fnames.add(fname)
               if fname == "fs/Makefile":
                   subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward"], input=block.encode(), check=True)
                   print("Applied SuSFS fs/Makefile hunk to kernel_prep for unified diff")
                   continue
-              if fname in new_map and old_map.get(fname) != new_map[fname]:
-                  res = subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"], input=new_map[fname].encode(), capture_output=True)
+              if fname == "security/selinux/ss/services.c":
+                  chosen = block
+                  if fname in new_map and old_map.get(fname) != new_map[fname]:
+                      res = subprocess.run(
+                          ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
+                          input=new_map[fname].encode(), capture_output=True
+                      )
+                      if res.returncode == 0:
+                          print(f"Upgraded {fname} to SuSFS {latest_sha[:7]} before adbroot patch")
+                          chosen = new_map[fname]
+                  subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward"], input=chosen.encode(), check=True)
+                  patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+                  services_handled = True
+                  continue
+              if fname == "kernel/sys.c":
+                  block = merge_sys_c_priority_hunks(block, new_map.get(fname, ""), "kernel_prep")
+                  kept_blocks.append([fname, block])
+                  continue
+              if fname in new_map and fname not in hook_files and old_map.get(fname) != new_map[fname]:
+                  res = subprocess.run(
+                      ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
+                      input=new_map[fname].encode(), capture_output=True
+                  )
                   if res.returncode == 0:
-                      print(f"Upgraded {fname} in-place in mi17_sm8850.patch to SuSFS v2.4.0")
+                      print(f"Upgraded {fname} in-place in mi17_sm8850.patch to SuSFS {latest_sha[:7]}")
                       block = new_map[fname]
               kept_blocks.append([fname, block])
 
-          with open("ci_center/configs/susfs/mi17_sm8850.patch", "w", encoding="utf-8") as f:
-              f.write("".join(b[1] for b in kept_blocks))
+          if not services_handled:
+              patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+
+          for fname, new_block in new_map.items():
+              if fname not in existing_fnames and fname not in old_map and fname not in hook_files:
+                  res = subprocess.run(
+                      ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
+                      input=new_block.encode(), capture_output=True
+                  )
+                  if res.returncode == 0:
+                      print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_sha[:7]})")
+                      kept_blocks.append([fname, new_block])
+
+          mi17_patch.write_text("".join(b[1] for b in kept_blocks), encoding="utf-8")
           PYEOF
           rm -rf susfs_latest
 
@@ -125,10 +322,10 @@ jobs:
           	default y
           EOF
 
-          # 6. Hook arch/arm64/Makefile to enable KSU_SUSFS_PRIORITY_UID_FILTER in KernelSU & strip -dirty / KokubanKernel
+          # 6. Hook arch/arm64/Makefile to enable KSU_SUSFS_PRIORITY_UID_FILTER in KernelSU & clean driver version
           cat << 'EOF' >> arch/arm64/Makefile
 
-          # Sync BakaSU with SuSFS v2.4.0 Priority UID Filter and clean KernelSU driver version string
+          # Sync BakaSU with SuSFS Priority UID Filter and clean KernelSU driver version string
           _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
             find "$(srctree)/KernelSU" -maxdepth 3 -type f \( -name "Makefile" -o -name "Kbuild" \) -exec sed -i \
               -e 's/--dirty//g' \
@@ -145,7 +342,7 @@ jobs:
 
           echo "ccflags-y += -Wno-error" >> fs/nomount/Makefile
 
-          # 7. Append NoMount and all SuSFS v2.4.0 flags for BRENE (10/10) to gki_defconfig
+          # 7. Append NoMount and all SuSFS flags for BRENE (10/10) to gki_defconfig
           cat << 'EOF' >> arch/arm64/configs/gki_defconfig
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
@@ -164,7 +361,7 @@ jobs:
           EOF
 
           # 8. Stage ONLY the new/combined files and append to mi17_sm8850.patch, then verify 0 duplicate files exist
-          git add fs arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          git add fs security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
           echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
           git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
           cd ..
@@ -179,12 +376,13 @@ jobs:
           assert not dups, f"Duplicate files in patch: {dups}"
           PYEOF
 
-      - name: Build Kernel via Kokuban CI Center
+      - name: Build Kernel via Kokuban CI Center (with BBG)
         working-directory: ci_center
         run: |
           chmod +x ./kokuban
           ./kokuban build mi17_sm8850 bakasu bakasu \
             --with-susfs \
+            --with-bbg \
             --no-hybridmount \
             --local-root "$GITHUB_WORKSPACE/kokuban-work"
 
@@ -201,9 +399,17 @@ jobs:
             KSU_VER="latest"
           fi
 
-          # 1. Copy compiled AnyKernel3 ZIP with the BakaSU version number in the filename
+          # Dynamically read compiled SuSFS version from include/linux/susfs.h
+          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" | head -n 1)
+          if [ -n "$SUSFS_H" ]; then
+            SUSFS_VER=$(grep -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" | head -n 1 || true)
+          fi
+          SUSFS_VER=${SUSFS_VER:-latest}
+          echo "Compiled with SuSFS version: $SUSFS_VER"
+
+          # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG tags in the filename
           find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-v2.4.0-NoMount.zip" \;
+            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-BBG-NoMount.zip" \;
 
           # 2. Fetch the matching arm64-v8a BakaSU Manager APK from nightly.link (with GitHub Releases fallback)
           mkdir -p /tmp/bakasu_apk
