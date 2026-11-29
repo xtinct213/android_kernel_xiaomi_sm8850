@@ -168,7 +168,6 @@ jobs:
               for nh in new_hunks:
                   if "PRIORITY_UID_FILTER" not in nh["raw"] and "getpriority" not in nh["raw"]:
                       continue
-                  # Ensure no overlap with existing mi17_sm8850 kernel/sys.c hunks
                   overlaps = any(
                       not (nh["old_s"] + nh["old_l"] <= bh["old_s"] or bh["old_s"] + bh["old_l"] <= nh["old_s"])
                       for bh in base_hunks
@@ -185,7 +184,7 @@ jobs:
                       added.append(nh)
                       print(f"Merged SuSFS PRIORITY_UID_FILTER/getpriority hunk into kernel/sys.c at line {nh['old_s']}")
                   else:
-                      print(f"Warning: kernel/sys.c getpriority hunk dry-run failed; keeping baseline kernel/sys.c")
+                      print("Warning: kernel/sys.c getpriority hunk dry-run failed; keeping baseline kernel/sys.c")
               if not added:
                   return base_block
               all_hunks = sorted(base_hunks + added, key=lambda x: x["old_s"])
@@ -204,26 +203,35 @@ jobs:
               if '"adbroot"' in src:
                   print("security/selinux/ss/services.c already hides adbroot")
                   return
-              for inc in ("#include <linux/cred.h>", "#include <linux/preempt.h>"):
-                  if inc not in src:
-                      src = src.replace("#include <linux/kernel.h>\n", f"#include <linux/kernel.h>\n{inc}\n", 1)
+              m_inc = re.search(r"^#include\s+", src, flags=re.MULTILINE)
+              assert m_inc, "Could not locate #include block in security/selinux/ss/services.c"
+              extra_incs = "".join(
+                  f"{inc}\n" for inc in ("#include <linux/cred.h>", "#include <linux/preempt.h>")
+                  if inc not in src
+              )
+              if extra_incs:
+                  src = src[:m_inc.start()] + extra_incs + src[m_inc.start():]
               m_fn = re.search(r"static\s+int\s+string_to_context_struct\s*\([^)]*\)\s*\{", src)
               assert m_fn, "Could not locate string_to_context_struct() in security/selinux/ss/services.c"
               fn_start = m_fn.start()
-              fn_end = src.find("\n}\n", fn_start)
-              assert fn_end != -1, "Could not find end of string_to_context_struct()"
+              m_end = re.search(r"\n\}\s*\n", src[fn_start:])
+              assert m_end, "Could not find end of string_to_context_struct()"
+              fn_end = fn_start + m_end.start()
               fn_body = src[fn_start:fn_end]
               pat = re.compile(
-                  r"(?P<stmt>(?P<var>\w+)\s*=\s*(?:symtab_search|hashtab_search)\([^,\n]*p_types[^,\n]*,\s*(?P<name>\w+)\s*\);\s*\n(?P<indent>[ \t]*)if\s*\(\s*!(?P=var)\s*\)[ \t]*\n[ \t]*goto\s+out;)"
+                  r"(?P<stmt>(?P<indent>[ \t]*)(?P<var>\w+)\s*=\s*(?:symtab_search|hashtab_search)\([^;]*p_types[^;]*,\s*(?P<name>\w+)\s*\);\s*\n"
+                  r"[ \t]*if\s*\([^\n]*!(?P=var)[^\n]*\)(?:[ \t]*\n[ \t]*goto\s+out;|[ \t]*\{[^}]*goto\s+out;\s*\}))"
               )
               m_type = pat.search(fn_body)
-              assert m_type, "Could not locate p_types lookup inside string_to_context_struct()"
+              assert m_type, f"Could not locate p_types lookup inside string_to_context_struct():\n{fn_body}"
               indent = m_type.group("indent")
               tname = m_type.group("name")
               inject = (
                   f"{m_type.group('stmt')}\n"
-                  f"{indent}if (unlikely(in_task() && current_uid().val >= 10000 && !strcmp({tname}, \"adbroot\")))\n"
-                  f"{indent}\tgoto out;"
+                  f"{indent}if (unlikely(in_task() && current_uid().val >= 10000 && !strcmp({tname}, \"adbroot\"))) {{\n"
+                  f"{indent}\trc = -EINVAL;\n"
+                  f"{indent}\tgoto out;\n"
+                  f"{indent}}}"
               )
               new_fn = fn_body[:m_type.start()] + inject + fn_body[m_type.end():]
               services_path.write_text(src[:fn_start] + new_fn + src[fn_end:], encoding="utf-8")
@@ -259,7 +267,10 @@ jobs:
           for fname, block in mi17_blocks:
               existing_fnames.add(fname)
               if fname == "fs/Makefile":
-                  subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward"], input=block.encode(), check=True)
+                  subprocess.run(
+                      ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
+                      input=block.encode(), check=True
+                  )
                   print("Applied SuSFS fs/Makefile hunk to kernel_prep for unified diff")
                   continue
               if fname == "security/selinux/ss/services.c":
@@ -272,7 +283,10 @@ jobs:
                       if res.returncode == 0:
                           print(f"Upgraded {fname} to SuSFS {latest_sha[:7]} before adbroot patch")
                           chosen = new_map[fname]
-                  subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward"], input=chosen.encode(), check=True)
+                  subprocess.run(
+                      ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
+                      input=chosen.encode(), check=True
+                  )
                   patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
                   services_handled = True
                   continue
@@ -360,7 +374,8 @@ jobs:
           CONFIG_NOMOUNT=y
           EOF
 
-          # 8. Stage ONLY the new/combined files and append to mi17_sm8850.patch, then verify 0 duplicate files exist
+          # 8. Remove any stray patch backup files, stage ONLY the new/combined files, and verify 0 duplicates
+          find . \( -name "*.orig" -o -name "*.rej" \) -delete
           git add fs security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
           echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
           git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
