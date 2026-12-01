@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
 
 env:
+  FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
   KBUILD_BUILD_USER: "XtinctionKernel"
-  KBUILD_BUILD_HOST: "bakasu"
+  KBUILD_BUILD_HOST: "build-host"
 
 jobs:
   build-kernel:
@@ -24,14 +25,15 @@ jobs:
             build-essential libssl-dev libelf-dev libdw-dev dwarves python3 \
             ccache rsync jq cpio kmod cargo rustc clang lld llvm
 
-      - name: Checkout android_kernel_xiaomi_sm8850 (bakasu)
+      - name: Checkout xtinct213/android_kernel_xiaomi_sm8850 (bakasu)
         uses: actions/checkout@v4
         with:
+          repository: xtinct213/android_kernel_xiaomi_sm8850
           ref: bakasu
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Enable BBG + Dynamically Upgrade SuSFS + Hide adbroot + NoMount + XtinctionKernel
+      - name: Clone CI Center & Enable BBG + Override Fork + Upgrade SuSFS + Hide adbroot + NoMount + XtinctionKernel
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
@@ -40,13 +42,14 @@ jobs:
           SUSFS_LATEST_SHA=$(git -C susfs_latest rev-parse HEAD)
 
           # 2 & 3. Dynamically detect pinned SuSFS SHA in ci_center, swap to latest HEAD,
-          #        inject BBG support for mi17_sm8850 in projects.json,
+          #        override mi17_sm8850 repo to dedicated fork & inject BBG in projects.json,
           #        apply XtinctionKernel branding (without touching -dirty in ci_center),
           #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
           #        and hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c
-          SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" python3 - << 'PYEOF'
+          FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" python3 - << 'PYEOF'
           import json, os, pathlib, re, subprocess
 
+          fork_repo = os.environ["FORK_REPO"]
           latest_sha = os.environ["SUSFS_LATEST_SHA"]
           ci_root = pathlib.Path("ci_center")
           projects_path = ci_root / "configs" / "projects.json"
@@ -117,25 +120,33 @@ jobs:
                   if updated != orig:
                       p.write_text(updated, encoding="utf-8")
 
-          # Inject Baseband-Guard support for mi17_sm8850 in projects.json using existing BBG schema
+          # Override mi17_sm8850 repo to dedicated fork and enable Baseband-Guard in projects.json
           if projects_path.exists():
               pdata = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
               projects_root = pdata.get("projects") if isinstance(pdata.get("projects"), dict) else pdata
               mi17_cfg = projects_root.get("mi17_sm8850")
-              if isinstance(mi17_cfg, dict) and (
-                  not mi17_cfg.get("bbg")
-                  or (isinstance(mi17_cfg.get("bbg"), dict) and not mi17_cfg["bbg"].get("setup_url"))
-              ):
-                  bbg_template = None
-                  for _, pcfg in projects_root.items():
-                      if isinstance(pcfg, dict) and isinstance(pcfg.get("bbg"), dict) and pcfg["bbg"].get("setup_url"):
-                          bbg_template = dict(pcfg["bbg"])
-                          break
-                  if not bbg_template:
-                      bbg_template = {"setup_url": "https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh"}
-                  mi17_cfg["bbg"] = bbg_template
-                  projects_path.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8")
-                  print(f"Enabled Baseband-Guard for mi17_sm8850 in projects.json: {bbg_template}")
+              if isinstance(mi17_cfg, dict):
+                  changed = False
+                  if mi17_cfg.get("repo") != fork_repo:
+                      mi17_cfg["repo"] = fork_repo
+                      changed = True
+                      print(f"Overrode mi17_sm8850 repo in projects.json -> {fork_repo}")
+                  if (
+                      not mi17_cfg.get("bbg")
+                      or (isinstance(mi17_cfg.get("bbg"), dict) and not mi17_cfg["bbg"].get("setup_url"))
+                  ):
+                      bbg_template = None
+                      for _, pcfg in projects_root.items():
+                          if isinstance(pcfg, dict) and isinstance(pcfg.get("bbg"), dict) and pcfg["bbg"].get("setup_url"):
+                              bbg_template = dict(pcfg["bbg"])
+                              break
+                      if not bbg_template:
+                          bbg_template = {"setup_url": "https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh"}
+                      mi17_cfg["bbg"] = bbg_template
+                      changed = True
+                      print(f"Enabled Baseband-Guard for mi17_sm8850 in projects.json: {bbg_template}")
+                  if changed:
+                      projects_path.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8")
 
           def parse_uni_blocks(text):
               cleaned = []
@@ -349,19 +360,24 @@ jobs:
           cp -r NoMount/kernel/src fs/nomount
           rm -rf NoMount
 
-          # 5. Declare KSU_SUSFS_PRIORITY_UID_FILTER in Kconfig so Kbuild never drops it during make gki_defconfig
+          # 5. Declare KSU_SUSFS_PRIORITY_UID_FILTER fallback in Kconfig (auto-removed at build time if BakaSU defines it)
           cat << 'EOF' >> fs/nomount/Kconfig
 
+          # BEGIN_SUSFS_PRIORITY_UID_FALLBACK
           config KSU_SUSFS_PRIORITY_UID_FILTER
-          	bool "SUSFS Priority UID Filter (v2.4.0+)"
-          	default y
+              bool "SUSFS Priority UID Filter (v2.4.0+)"
+              default y
+          # END_SUSFS_PRIORITY_UID_FALLBACK
           EOF
 
-          # 6. Hook arch/arm64/Makefile to enable KSU_SUSFS_PRIORITY_UID_FILTER in KernelSU & clean driver version
+          # 6. Hook arch/arm64/Makefile to deduplicate KSU_SUSFS_PRIORITY_UID_FILTER, sync flags & clean driver version
           cat << 'EOF' >> arch/arm64/Makefile
 
           # Sync BakaSU with SuSFS Priority UID Filter and clean KernelSU driver version string
           _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
+            if grep -rq "config KSU_SUSFS_PRIORITY_UID_FILTER" "$(srctree)/KernelSU" 2>/dev/null; then \
+              sed -i '/# BEGIN_SUSFS_PRIORITY_UID_FALLBACK/,/# END_SUSFS_PRIORITY_UID_FALLBACK/d' "$(srctree)/fs/nomount/Kconfig" 2>/dev/null || true; \
+            fi; \
             find "$(srctree)/KernelSU" -maxdepth 3 -type f \( -name "Makefile" -o -name "Kbuild" \) -exec sed -i \
               -e 's/--dirty//g' \
               -e 's/-dirty//g' \
@@ -377,14 +393,13 @@ jobs:
 
           echo "ccflags-y += -Wno-error" >> fs/nomount/Makefile
 
-          # 7. Append NoMount and all SuSFS flags for BRENE (10/10) to gki_defconfig
+          # 7. Append NoMount and active SuSFS 2.4 flags for BRENE (10/10) to gki_defconfig (deprecated SUS_SU removed)
           cat << 'EOF' >> arch/arm64/configs/gki_defconfig
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
           CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          CONFIG_KSU_SUSFS_SUS_SU=y
           CONFIG_KSU_SUSFS_SPOOF_UNAME=y
           CONFIG_KSU_SUSFS_ENABLE_LOG=y
           CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
@@ -411,6 +426,12 @@ jobs:
           print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
           assert not dups, f"Duplicate files in patch: {dups}"
           PYEOF
+
+      - name: Configure Git auth for fork
+        run: |
+          git config --global \
+            url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${FORK_REPO}".insteadOf \
+            "https://github.com/${FORK_REPO}"
 
       - name: Build Kernel via Kokuban CI Center (with BBG)
         working-directory: ci_center
@@ -442,6 +463,18 @@ jobs:
           fi
           SUSFS_VER=${SUSFS_VER:-latest}
           echo "Compiled with SuSFS version: $SUSFS_VER"
+
+          # Verify compiled .config flags and kernel build identity
+          BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
+          if [ -n "$BUILD_CFG" ]; then
+            echo "=== Compiled KSU / SuSFS / NoMount flags ==="
+            grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT)' "$BUILD_CFG" || true
+          fi
+          COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
+          if [ -n "$COMPILE_H" ]; then
+            echo "=== Compiled kernel build identity ==="
+            grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
+          fi
 
           # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG tags in the filename
           find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
