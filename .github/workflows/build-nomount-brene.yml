@@ -360,7 +360,7 @@ jobs:
           cp -r NoMount/kernel/src fs/nomount
           rm -rf NoMount
 
-          # 5. Declare KSU_SUSFS_PRIORITY_UID_FILTER fallback in Kconfig (auto-removed at build time if BakaSU defines it)
+          # 5. Declare KSU_SUSFS_PRIORITY_UID_FILTER fallback in Kconfig (auto-removed once if BakaSU defines it)
           cat << 'EOF' >> fs/nomount/Kconfig
 
           # BEGIN_SUSFS_PRIORITY_UID_FALLBACK
@@ -375,14 +375,19 @@ jobs:
 
           # Sync BakaSU with SuSFS Priority UID Filter and clean KernelSU driver version string
           _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
-            if grep -rq "config KSU_SUSFS_PRIORITY_UID_FILTER" "$(srctree)/KernelSU" 2>/dev/null; then \
+            if grep -q "BEGIN_SUSFS_PRIORITY_UID_FALLBACK" "$(srctree)/fs/nomount/Kconfig" 2>/dev/null && \
+               grep -rq "config KSU_SUSFS_PRIORITY_UID_FILTER" "$(srctree)/KernelSU" 2>/dev/null; then \
               sed -i '/# BEGIN_SUSFS_PRIORITY_UID_FALLBACK/,/# END_SUSFS_PRIORITY_UID_FALLBACK/d' "$(srctree)/fs/nomount/Kconfig" 2>/dev/null || true; \
             fi; \
-            find "$(srctree)/KernelSU" -maxdepth 3 -type f \( -name "Makefile" -o -name "Kbuild" \) -exec sed -i \
-              -e 's/--dirty//g' \
-              -e 's/-dirty//g' \
-              -e 's/KokubanKernel@BakaSU/XtinctionKernel/g' \
-              -e 's/KokubanKernel/XtinctionKernel/g' {} + 2>/dev/null || true; \
+            for mk in $$(find "$(srctree)/KernelSU" -maxdepth 3 -type f \( -name "Makefile" -o -name "Kbuild" \) 2>/dev/null); do \
+              if grep -q -- "-dirty" "$$mk" 2>/dev/null || grep -q "KokubanKernel" "$$mk" 2>/dev/null; then \
+                sed -i \
+                  -e 's/--dirty//g' \
+                  -e 's/-dirty//g' \
+                  -e 's/KokubanKernel@BakaSU/XtinctionKernel/g' \
+                  -e 's/KokubanKernel/XtinctionKernel/g' "$$mk" 2>/dev/null || true; \
+              fi; \
+            done; \
             for mk in "$(srctree)/KernelSU/kernel/Makefile" "$(srctree)/KernelSU/kernel/Kbuild"; do \
               if [ -f "$$mk" ] && ! grep -q "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER" "$$mk"; then \
                 printf '\nccflags-y += -DCONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=1\n' >> "$$mk"; \
@@ -467,8 +472,8 @@ jobs:
           # Verify compiled .config flags and kernel build identity
           BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
           if [ -n "$BUILD_CFG" ]; then
-            echo "=== Compiled KSU / SuSFS / NoMount flags ==="
-            grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT)' "$BUILD_CFG" || true
+            echo "=== Compiled KSU / SuSFS / NoMount / BBG flags ==="
+            grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_BBG|CONFIG_LSM)' "$BUILD_CFG" || true
           fi
           COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
           if [ -n "$COMPILE_H" ]; then
