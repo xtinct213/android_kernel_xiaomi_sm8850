@@ -1,3 +1,48 @@
+# XtinctionKernel — Xiaomi 17 Pro Max (SM8850)
+
+Custom Linux **6.12.69** (Android 16 GKI) kernel fork for the **Xiaomi 17 Pro Max (`popsicle` / `sm8850`)**, built with kernel-level root integration, mount isolation, and anti-detection hardening.
+
+## Build Specifications
+
+| Parameter | Value |
+| :--- | :--- |
+| **Kernel Branding** | `XtinctionKernel` (`XtinctionKernel@bakasu`) |
+| **Base Kernel** | Linux `6.12.69` (Android 16 GKI) |
+| **Target Device** | Xiaomi 17 Pro Max (`popsicle` / `sm8850`) |
+| **CI Workflow** | `.github/workflows/build-nomount-brene.yml` |
+
+## Integrated Patches & Features
+
+* **BakaSU Root Integration:** Built-in BakaSU support with verified manual kernel hooks and a version-matched BakaSU Manager bundled into the release package.
+* **SuSFS v2.4.0:** Integrated SuSFS v2.4.0 root-hiding framework, including `PRIORITY_UID_FILTER` hunks merged into `kernel/sys.c` to prevent UID and process enumeration leaks.
+* **NoMount (BRENE Stack):** Replaces Hybrid Mount with **NoMount** to minimize mount-table exposure and pair cleanly with BRENE / BreZygisk setups.
+* **SELinux `adbroot` Hiding:** Dynamically patches `security/selinux/ss/services.c` during compilation to conceal `adbroot` SELinux context traces.
+* **Baseband-Guard (BBG):** Enforces write protection on critical modem and baseband partitions.
+* **Clean Release Versioning:** Strips `-dirty` localversion suffixes during CI builds for clean kernel version reporting.
+
+## Automated Build Workflow
+
+Compilation and packaging are automated via GitHub Actions in **`.github/workflows/build-nomount-brene.yml`**, which handles:
+1. Applying dynamic source patches (`kernel/sys.c`, `security/selinux/ss/services.c`, SuSFS v2.4.0, NoMount, and BBG).
+2. Compiling the kernel with clean `XtinctionKernel@bakasu` localversion branding.
+3. Packaging flashable AnyKernel3 artifacts alongside the matching BakaSU Manager.
+
+## Installation
+
+1. Back up your current `boot`, `init_boot`, and `dtbo` partitions in recovery.
+2. Flash the compiled **AnyKernel3** `.zip` in TWRP (or your preferred kernel flasher).
+3. Install the bundled **BakaSU Manager** APK if not already installed, then reboot.
+
+> **Disclaimer:** Flashing custom kernels carries inherent risk. Always keep a full backup of your stock partitions before flashing.
+
+## Credits & License
+
+* Upstream SM8850 / GKI source: [YuzakiKokuban/android_kernel_xiaomi_sm8850](https://github.com/YuzakiKokuban/android_kernel_xiaomi_sm8850) & [cctv18/android_gki_kernel_common](https://github.com/cctv18/android_gki_kernel_common)
+* Root, Hiding & Security Components: BakaSU, SuSFS (`simonpunk/susfs4ksu`), NoMount, and Baseband-Guard
+* Distributed under the **GNU General Public License v2.0** (see `COPYING`)
+
+---
+
 # Kokuban 内核 for 小米 17 系列
 
 <p align="center">
