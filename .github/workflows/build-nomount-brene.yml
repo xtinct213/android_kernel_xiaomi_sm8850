@@ -33,65 +33,106 @@ jobs:
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Enable BBG + Override Fork + Upgrade SuSFS + Hide adbroot + NoMount + XtinctionKernel
+      - name: Clone CI Center & Upgrade BakaSU + SuSFS + Fix selinux_hide Symbols + BBG + NoMount
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
-          # 1. Fetch latest SuSFS commit from simonpunk/susfs4ksu (gki-android16-6.12)
+          # 1a. Fetch latest SuSFS commit from simonpunk/susfs4ksu (gki-android16-6.12)
           git clone -b gki-android16-6.12 https://gitlab.com/simonpunk/susfs4ksu.git susfs_latest
           SUSFS_LATEST_SHA=$(git -C susfs_latest rev-parse HEAD)
 
-          # 2 & 3. Dynamically detect pinned SuSFS SHA in ci_center, swap to latest HEAD,
+          # 1b. Fetch latest BakaSU commit graph (main) to detect & upgrade any pinned BakaSU SHA/tag in ci_center
+          git clone --filter=blob:none --no-checkout -b main https://github.com/Baka-SU/BakaSU.git bakasu_latest
+          BAKASU_LATEST_SHA=$(git -C bakasu_latest rev-parse HEAD)
+
+          # 2 & 3. Upgrade pinned SuSFS & BakaSU refs in ci_center,
           #        override mi17_sm8850 repo to dedicated fork & inject BBG in projects.json,
           #        apply XtinctionKernel branding (without touching -dirty in ci_center),
           #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
-          #        and hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c
-          FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" python3 - << 'PYEOF'
+          #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
+          #        and export selinux_hide target functions as non-static noinline __used to prevent ABI cloning
+          FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
           import json, os, pathlib, re, subprocess
 
           fork_repo = os.environ["FORK_REPO"]
-          latest_sha = os.environ["SUSFS_LATEST_SHA"]
+          latest_susfs_sha = os.environ["SUSFS_LATEST_SHA"]
+          latest_bakasu_sha = os.environ["BAKASU_LATEST_SHA"]
           ci_root = pathlib.Path("ci_center")
           projects_path = ci_root / "configs" / "projects.json"
 
-          def is_susfs_commit(sha):
+          def is_git_commit(repo_dir, sha):
               if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
                   return False
               res = subprocess.run(
-                  ["git", "-C", "susfs_latest", "cat-file", "-t", sha],
+                  ["git", "-C", repo_dir, "cat-file", "-t", sha],
                   capture_output=True, text=True
               )
               return res.returncode == 0 and res.stdout.strip() == "commit"
 
-          def collect_susfs_revs(obj, in_susfs=False):
+          def is_git_tag(repo_dir, ref):
+              if not ref or ref in ("main", "master", "bakasu"):
+                  return False
+              res = subprocess.run(
+                  ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", f"refs/tags/{ref}"],
+                  capture_output=True, text=True
+              )
+              return res.returncode == 0
+
+          def collect_revs(obj, key_substr, in_scope=False):
               revs = []
               if isinstance(obj, dict):
                   for k, v in obj.items():
                       kl = k.lower()
-                      if in_susfs and kl in ("revision", "rev", "commit", "sha", "ref") and isinstance(v, str):
+                      if in_scope and kl in ("revision", "rev", "commit", "sha", "ref", "tag") and isinstance(v, str):
                           revs.append(v.strip())
                       else:
-                          revs.extend(collect_susfs_revs(v, in_susfs or ("susfs" in kl)))
+                          revs.extend(collect_revs(v, key_substr, in_scope or (key_substr in kl)))
               elif isinstance(obj, list):
                   for item in obj:
-                      revs.extend(collect_susfs_revs(item, in_susfs))
+                      revs.extend(collect_revs(item, key_substr, in_scope))
               return revs
 
-          old_sha = None
+          def replace_bakasu_tags_in_json(obj, in_scope=False):
+              changed = False
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      kl = k.lower()
+                      scope = in_scope or ("bakasu" in kl) or ("ksu" in kl)
+                      if scope and kl in ("revision", "rev", "commit", "sha", "ref", "tag") and isinstance(v, str):
+                          val = v.strip()
+                          if is_git_commit("bakasu_latest", val) and val != latest_bakasu_sha:
+                              obj[k] = latest_bakasu_sha
+                              changed = True
+                              print(f"Upgraded pinned BakaSU commit in JSON ({k}): {val} -> {latest_bakasu_sha}")
+                          elif is_git_tag("bakasu_latest", val):
+                              obj[k] = "main"
+                              changed = True
+                              print(f"Upgraded pinned BakaSU tag in JSON ({k}): {val} -> main")
+                      else:
+                          if replace_bakasu_tags_in_json(v, scope):
+                              changed = True
+              elif isinstance(obj, list):
+                  for item in obj:
+                      if replace_bakasu_tags_in_json(item, in_scope):
+                          changed = True
+              return changed
+
+          # Detect pinned SuSFS SHA
+          old_susfs_sha = None
           if projects_path.exists():
               try:
                   data = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
                   mi17_node = data.get("mi17_sm8850") or (data.get("projects") or {}).get("mi17_sm8850")
-                  candidates = collect_susfs_revs(mi17_node) if mi17_node else []
-                  candidates += collect_susfs_revs(data)
+                  candidates = collect_revs(mi17_node, "susfs") if mi17_node else []
+                  candidates += collect_revs(data, "susfs")
                   for c in candidates:
-                      if is_susfs_commit(c):
-                          old_sha = c
+                      if is_git_commit("susfs_latest", c):
+                          old_susfs_sha = c
                           break
               except Exception as e:
                   print(f"Warning: could not parse projects.json ({e}), falling back to SHA scan")
 
-          if not old_sha:
+          if not old_susfs_sha:
               seen = set()
               for p in ci_root.rglob("*"):
                   if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
@@ -99,26 +140,52 @@ jobs:
                       for m in re.findall(r"\b[0-9a-f]{40}\b", text):
                           if m not in seen:
                               seen.add(m)
-                              if is_susfs_commit(m):
-                                  old_sha = m
+                              if is_git_commit("susfs_latest", m):
+                                  old_susfs_sha = m
                                   break
-                  if old_sha:
+                  if old_susfs_sha:
                       break
 
-          print(f"Detected pinned SuSFS commit in ci_center: {old_sha or 'NONE'}")
-          print(f"Target latest SuSFS commit (gki-android16-6.12): {latest_sha}")
+          # Detect any pinned BakaSU SHA across ci_center
+          old_bakasu_shas = set()
+          seen_bakasu = set()
+          for p in ci_root.rglob("*"):
+              if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
+                  text = p.read_text(encoding="utf-8", errors="replace")
+                  for m in re.findall(r"\b[0-9a-f]{40}\b", text):
+                      if m not in seen_bakasu and m != old_susfs_sha and m != latest_susfs_sha:
+                          seen_bakasu.add(m)
+                          if is_git_commit("bakasu_latest", m):
+                              old_bakasu_shas.add(m)
+
+          print(f"Detected pinned SuSFS commit in ci_center: {old_susfs_sha or 'NONE'}")
+          print(f"Target latest SuSFS commit (gki-android16-6.12): {latest_susfs_sha}")
+          print(f"Detected pinned BakaSU commits in ci_center: {sorted(old_bakasu_shas) or 'NONE (likely tracking main)'}")
+          print(f"Target latest BakaSU commit (main): {latest_bakasu_sha}")
 
           for p in ci_root.rglob("*"):
               if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
                   orig = p.read_text(encoding="utf-8", errors="replace")
                   updated = orig
-                  if old_sha and old_sha != latest_sha:
-                      updated = re.sub(rf"\b{re.escape(old_sha)}\b", latest_sha, updated)
+                  if old_susfs_sha and old_susfs_sha != latest_susfs_sha:
+                      updated = re.sub(rf"\b{re.escape(old_susfs_sha)}\b", latest_susfs_sha, updated)
+                  for bsha in old_bakasu_shas:
+                      if bsha != latest_bakasu_sha:
+                          updated = re.sub(rf"\b{re.escape(bsha)}\b", latest_bakasu_sha, updated)
                   updated = updated.replace("Kokuban-SilverWolf", "XtinctionKernel")
                   updated = updated.replace("KokubanKernel@BakaSU", "XtinctionKernel")
                   updated = updated.replace("KokubanKernel", "XtinctionKernel")
                   if updated != orig:
                       p.write_text(updated, encoding="utf-8")
+
+          # Also upgrade any BakaSU tags pinned inside ci_center JSON configs
+          for jp in ci_root.rglob("*.json"):
+              try:
+                  jdata = json.loads(jp.read_text(encoding="utf-8", errors="replace"))
+                  if replace_bakasu_tags_in_json(jdata):
+                      jp.write_text(json.dumps(jdata, indent=2) + "\n", encoding="utf-8")
+              except Exception:
+                  pass
 
           # Override mi17_sm8850 repo to dedicated fork and enable Baseband-Guard in projects.json
           if projects_path.exists():
@@ -243,7 +310,7 @@ jobs:
               )
               if extra_incs:
                   src = src[:m_inc.start()] + extra_incs + src[m_inc.start():]
-              m_fn = re.search(r"static\s+int\s+string_to_context_struct\s*\([^)]*\)\s*\{", src)
+              m_fn = re.search(r"(?:static\s+|noinline\s+|__used\s+)*int\s+string_to_context_struct\s*\([^)]*\)\s*\{", src)
               assert m_fn, "Could not locate string_to_context_struct() in security/selinux/ss/services.c"
               fn_start = m_fn.start()
               m_end = re.search(r"\n\}\s*\n", src[fn_start:])
@@ -269,6 +336,42 @@ jobs:
               services_path.write_text(src[:fn_start] + new_fn + src[fn_end:], encoding="utf-8")
               print("Patched security/selinux/ss/services.c to hide adbroot from app UIDs (>= 10000)")
 
+          def patch_services_export_selinux_hide_symbols(services_path):
+              src = services_path.read_text(encoding="utf-8", errors="replace")
+              targets = [
+                  ("void", "context_struct_compute_av"),
+                  ("int", "string_to_context_struct"),
+                  ("int", "context_struct_to_string"),
+              ]
+              for ret_type, fn_name in targets:
+                  # Strip 'static' from any forward declaration so external linkage matches
+                  fwd_pat = re.compile(
+                      rf"^static\s+({ret_type}\s+{fn_name}\s*\([^;{{}}]*\)\s*;)",
+                      flags=re.MULTILINE,
+                  )
+                  src, fwd_n = fwd_pat.subn(r"\1", src)
+
+                  if re.search(rf"^noinline\s+__used\s+{ret_type}\s+{fn_name}\s*\(", src, flags=re.MULTILINE):
+                      print(f"{fn_name} already exported as noinline __used")
+                      continue
+
+                  def_pat = re.compile(
+                      rf"^static\s+(?:noinline\s+)?({ret_type}\s+{fn_name}\s*\([^;{{}}]*\))(\s*\{{)",
+                      flags=re.MULTILINE,
+                  )
+                  m = def_pat.search(src)
+                  if not m:
+                      print(f"Warning: static definition of {fn_name} not found in {services_path}")
+                      continue
+                  sig, brace = m.group(1), m.group(2)
+                  has_proto = fwd_n > 0 or bool(
+                      re.search(rf"^{ret_type}\s+{fn_name}\s*\([^;{{}}]*\)\s*;", src, flags=re.MULTILINE)
+                  )
+                  proto = "" if has_proto else f"{sig};\n"
+                  src = src[:m.start()] + f"{proto}noinline __used {sig}{brace}" + src[m.end():]
+                  print(f"Promoted {fn_name} in {services_path} to non-static noinline __used")
+              services_path.write_text(src, encoding="utf-8")
+
           patch_rel = "kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
           old_map, new_map = {}, {}
           try:
@@ -277,9 +380,9 @@ jobs:
                   text=True, errors="replace"
               )
               new_map = dict(parse_uni_blocks(new_p))
-              if old_sha and old_sha != latest_sha:
+              if old_susfs_sha and old_susfs_sha != latest_susfs_sha:
                   old_p = subprocess.check_output(
-                      ["git", "-C", "susfs_latest", "show", f"{old_sha}:{patch_rel}"],
+                      ["git", "-C", "susfs_latest", "show", f"{old_susfs_sha}:{patch_rel}"],
                       text=True, errors="replace"
                   )
                   old_map = dict(parse_uni_blocks(old_p))
@@ -313,13 +416,15 @@ jobs:
                           input=new_map[fname].encode(), capture_output=True
                       )
                       if res.returncode == 0:
-                          print(f"Upgraded {fname} to SuSFS {latest_sha[:7]} before adbroot patch")
+                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before services.c patches")
                           chosen = new_map[fname]
                   subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
                       input=chosen.encode(), check=True
                   )
-                  patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+                  services_file = pathlib.Path("kernel_prep/security/selinux/ss/services.c")
+                  patch_services_hide_adbroot(services_file)
+                  patch_services_export_selinux_hide_symbols(services_file)
                   services_handled = True
                   continue
               if fname == "kernel/sys.c":
@@ -332,12 +437,14 @@ jobs:
                       input=new_map[fname].encode(), capture_output=True
                   )
                   if res.returncode == 0:
-                      print(f"Upgraded {fname} in-place in mi17_sm8850.patch to SuSFS {latest_sha[:7]}")
+                      print(f"Upgraded {fname} in-place in mi17_sm8850.patch to SuSFS {latest_susfs_sha[:7]}")
                       block = new_map[fname]
               kept_blocks.append([fname, block])
 
           if not services_handled:
-              patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+              services_file = pathlib.Path("kernel_prep/security/selinux/ss/services.c")
+              patch_services_hide_adbroot(services_file)
+              patch_services_export_selinux_hide_symbols(services_file)
 
           for fname, new_block in new_map.items():
               if fname not in existing_fnames and fname not in old_map and fname not in hook_files:
@@ -346,12 +453,12 @@ jobs:
                       input=new_block.encode(), capture_output=True
                   )
                   if res.returncode == 0:
-                      print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_sha[:7]})")
+                      print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_susfs_sha[:7]})")
                       kept_blocks.append([fname, new_block])
 
           mi17_patch.write_text("".join(b[1] for b in kept_blocks), encoding="utf-8")
           PYEOF
-          rm -rf susfs_latest
+          rm -rf susfs_latest bakasu_latest
 
           cd kernel_prep
           # 4. Integrate NoMount on top of the SuSFS-patched fs/Makefile
@@ -417,96 +524,4 @@ jobs:
 
           # 8. Remove any stray patch backup files, stage ONLY the new/combined files, and verify 0 duplicates
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
-          git add fs security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
-          echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
-          git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
-          cd ..
-          rm -rf kernel_prep
-
-          python3 - << 'PYEOF'
-          import re
-          with open("ci_center/configs/susfs/mi17_sm8850.patch", "r", encoding="utf-8") as f:
-              files = [m.group(1).strip() for m in re.finditer(r"^--- a/([^\t\r\n]+)", f.read(), flags=re.MULTILINE)]
-          dups = [x for x in set(files) if files.count(x) > 1]
-          print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
-          assert not dups, f"Duplicate files in patch: {dups}"
-          PYEOF
-
-      - name: Configure Git auth for fork
-        run: |
-          git config --global \
-            url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${FORK_REPO}".insteadOf \
-            "https://github.com/${FORK_REPO}"
-
-      - name: Build Kernel via Kokuban CI Center (with BBG)
-        working-directory: ci_center
-        run: |
-          chmod +x ./kokuban
-          ./kokuban build mi17_sm8850 bakasu bakasu \
-            --with-susfs \
-            --with-bbg \
-            --no-hybridmount \
-            --local-root "$GITHUB_WORKSPACE/kokuban-work"
-
-      - name: Collect Kernel ZIP & Matching BakaSU Manager APK (arm64-v8a)
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/artifact_out"
-          KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
-          if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
-            cd "$KSU_DIR"
-            COUNT=$(git rev-list --count HEAD)
-            KSU_VER=$((30000 + COUNT))
-            echo "Compiled with BakaSU version code: $KSU_VER"
-          else
-            KSU_VER="latest"
-          fi
-
-          # Dynamically read compiled SuSFS version from include/linux/susfs.h
-          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" | head -n 1)
-          if [ -n "$SUSFS_H" ]; then
-            SUSFS_VER=$(grep -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" | head -n 1 || true)
-          fi
-          SUSFS_VER=${SUSFS_VER:-latest}
-          echo "Compiled with SuSFS version: $SUSFS_VER"
-
-          # Verify compiled .config flags and kernel build identity
-          BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
-          if [ -n "$BUILD_CFG" ]; then
-            echo "=== Compiled KSU / SuSFS / NoMount / BBG flags ==="
-            grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_BBG|CONFIG_LSM)' "$BUILD_CFG" || true
-          fi
-          COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
-          if [ -n "$COMPILE_H" ]; then
-            echo "=== Compiled kernel build identity ==="
-            grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
-          fi
-
-          # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG tags in the filename
-          find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-BBG-NoMount.zip" \;
-
-          # 2. Fetch the matching arm64-v8a BakaSU Manager APK from nightly.link (with GitHub Releases fallback)
-          mkdir -p /tmp/bakasu_apk
-          if curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" -o /tmp/bakasu_apk/Manager-release.zip; then
-            unzip -o /tmp/bakasu_apk/Manager-release.zip -d /tmp/bakasu_apk/
-            APK_FILE=$(find /tmp/bakasu_apk -type f \( -iname "*arm64*" -o -iname "*aarch64*" \) -name "*.apk" | head -n 1)
-            [ -z "$APK_FILE" ] && APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" | head -n 1)
-            if [ -n "$APK_FILE" ]; then
-              cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
-            fi
-          else
-            APK_URL=$(curl -s https://api.github.com/repos/Baka-SU/BakaSU/releases | jq -r '.[0].assets[] | select((.name | endswith(".apk")) and (.name | test("arm64|aarch64"; "i"))) | .browser_download_url' | head -n 1)
-            if [ -n "$APK_URL" ] && [ "$APK_URL" != "null" ]; then
-              curl -LSs "$APK_URL" -o "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
-            fi
-          fi
-
-          ls -lh "$GITHUB_WORKSPACE/artifact_out"
-
-      - name: Upload Kernel ZIP & BakaSU Manager Bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: XtinctionKernel-BakaSU-Bundle
-          path: |
-            artifact_out/*.zip
-            artifact_out/*.apk
+          git add fs security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs
