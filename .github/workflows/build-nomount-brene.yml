@@ -524,112 +524,99 @@ jobs:
 
           # 8. Remove any stray patch backup files, stage ONLY the new/combined files, and verify 0 duplicates
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
-          ggit add fs security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
-       echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
-       git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
-       cd ..
-       rm -rf kernel_prep
+          git add fs security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
+          git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
+          cd ..
+          rm -rf kernel_prep
 
-       python3 - << 'PYEOF'
-       import re
-       with open("ci_center/configs/susfs/mi17_sm8850.patch", "r", encoding="utf-8") as f:
-           files = [m.group(1).strip() for m in re.finditer(r"^--- a/([^\t\r\n]+)", f.read(), flags=re.MULTILINE)]
-       dups = [x for x in set(files) if files.count(x) > 1]
-       print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
-       assert not dups, f"Duplicate files in patch: {dups}"
-       PYEOF
+          python3 - << 'PYEOF'
+          import re
+          with open("ci_center/configs/susfs/mi17_sm8850.patch", "r", encoding="utf-8") as f:
+              files = [m.group(1).strip() for m in re.finditer(r"^--- a/([^\t\r\n]+)", f.read(), flags=re.MULTILINE)]
+          dups = [x for x in set(files) if files.count(x) > 1]
+          print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
+          assert not dups, f"Duplicate files in patch: {dups}"
+          PYEOF
 
-   - name: Configure Git auth for fork
-     run: |
-       git config --global \
-         url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${FORK_REPO}".insteadOf \
-         "https://github.com/${FORK_REPO}"
+      - name: Configure Git auth for fork
+        run: |
+          git config --global \
+            url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${FORK_REPO}".insteadOf \
+            "https://github.com/${FORK_REPO}"
 
-   - name: Build Kernel via Kokuban CI Center (with BBG)
-     working-directory: ci_center
-     run: |
-       chmod +x ./kokuban
-       ./kokuban build mi17_sm8850 bakasu bakasu \
-         --with-susfs \
-         --with-bbg \
-         --no-hybridmount \
-         --local-root "$GITHUB_WORKSPACE/kokuban-work"
+      - name: Build Kernel via Kokuban CI Center (with BBG)
+        working-directory: ci_center
+        run: |
+          chmod +x ./kokuban
+          ./kokuban build mi17_sm8850 bakasu bakasu \
+            --with-susfs \
+            --with-bbg \
+            --no-hybridmount \
+            --local-root "$GITHUB_WORKSPACE/kokuban-work"
 
-   - name: Collect Kernel ZIP, Verify selinux_hide Symbols & Matching BakaSU Manager APK (arm64-v8a)
-     run: |
-       mkdir -p "$GITHUB_WORKSPACE/artifact_out"
-       KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
-       if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
-         COUNT=$(git -C "$KSU_DIR" rev-list --count HEAD)
-         KSU_VER=$((30000 + COUNT))
-         echo "Compiled with BakaSU version code: $KSU_VER ($(git -C "$KSU_DIR" log -1 --oneline))"
-       else
-         KSU_VER="latest"
-       fi
+      - name: Collect Kernel ZIP, Verify selinux_hide Symbols & Matching BakaSU Manager APK (arm64-v8a)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifact_out"
+          KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
+          if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
+            COUNT=$(git -C "$KSU_DIR" rev-list --count HEAD)
+            KSU_VER=$((30000 + COUNT))
+            echo "Compiled with BakaSU version code: $KSU_VER ($(git -C "$KSU_DIR" log -1 --oneline))"
+          else
+            KSU_VER="latest"
+          fi
 
-       # Verify exact unsuffixed SELinux symbols in System.map (fail fast if Clang/LTO cloned them)
-       SYS_MAP=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name "System.map" | head -n 1)
-       if [ -n "$SYS_MAP" ]; then
-         echo "=== SELinux symbols for selinux_hide in System.map ==="
-         grep -E ' (context_struct_compute_av|string_to_context_struct|context_struct_to_string)(\.|$)' "$SYS_MAP" || true
-         for sym in context_struct_compute_av string_to_context_struct; do
-           if ! grep -Eq " [tT] ${sym}$" "$SYS_MAP"; then
-             echo "ERROR: Exact unsuffixed symbol '${sym}' missing from System.map (compiler-cloned symbol will break selinux_hide)!"
-             exit 1
-           fi
-         done
-         echo "Verified exact unsuffixed SELinux symbols in System.map"
-       else
-         echo "Warning: System.map not found under kokuban-work; skipped symbol verification"
-       fi
+          # Verify exact unsuffixed SELinux symbols in System.map (fail fast if Clang/LTO cloned them)
+          SYS_MAP=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name "System.map" | head -n 1)
+          if [ -n "$SYS_MAP" ]; then
+            echo "=== SELinux symbols for selinux_hide in System.map ==="
+            grep -E ' (context_struct_compute_av|string_to_context_struct|context_struct_to_string)(\.|$)' "$SYS_MAP" || true
+            for sym in context_struct_compute_av string_to_context_struct; do
+              if ! grep -Eq " [tT] ${sym}$" "$SYS_MAP"; then
+                echo "ERROR: Exact unsuffixed symbol '${sym}' missing from System.map (compiler-cloned symbol will break selinux_hide)!"
+                exit 1
+              fi
+            done
+            echo "Verified exact unsuffixed SELinux symbols in System.map"
+          else
+            echo "Warning: System.map not found under kokuban-work; skipped symbol verification"
+          fi
 
-       # Dynamically read compiled SuSFS version from include/linux/susfs.h
-       SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" | head -n 1)
-       if [ -n "$SUSFS_H" ]; then
-         SUSFS_VER=$(grep -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" | head -n 1 || true)
-       fi
-       SUSFS_VER=${SUSFS_VER:-latest}
-       echo "Compiled with SuSFS version: $SUSFS_VER"
+          # Dynamically read compiled SuSFS version from include/linux/susfs.h
+          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" | head -n 1)
+          if [ -n "$SUSFS_H" ]; then
+            SUSFS_VER=$(grep -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" | head -n 1 || true)
+          fi
+          SUSFS_VER=${SUSFS_VER:-latest}
+          echo "Compiled with SuSFS version: $SUSFS_VER"
 
-       # Verify compiled .config flags and kernel build identity
-       BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
-       if [ -n "$BUILD_CFG" ]; then
-         echo "=== Compiled KSU / SuSFS / NoMount / BBG flags ==="
-         grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_BBG|CONFIG_LSM)' "$BUILD_CFG" || true
-       fi
-       COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
-       if [ -n "$COMPILE_H" ]; then
-         echo "=== Compiled kernel build identity ==="
-         grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
-       fi
+          # Verify compiled .config flags and kernel build identity
+          BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
+          if [ -n "$BUILD_CFG" ]; then
+            echo "=== Compiled KSU / SuSFS / NoMount / BBG flags ==="
+            grep -E '^(CONFIG_KSU|CONFIG_KSU_SUSFS|CONFIG_NOMOUNT|CONFIG_BBG|CONFIG_LSM)' "$BUILD_CFG" || true
+          fi
+          COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
+          if [ -n "$COMPILE_H" ]; then
+            echo "=== Compiled kernel build identity ==="
+            grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
+          fi
 
-       # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG tags in the filename
-       find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-         -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-BBG-NoMount.zip" \;
+          # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG tags in the filename
+          find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
+            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-BBG-NoMount.zip" \;
 
-       # 2. Fetch the matching arm64-v8a BakaSU Manager APK from nightly.link (with GitHub Releases fallback)
-       mkdir -p /tmp/bakasu_apk
-       if curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" -o /tmp/bakasu_apk/Manager-release.zip; then
-         unzip -o /tmp/bakasu_apk/Manager-release.zip -d /tmp/bakasu_apk/
-         APK_FILE=$(find /tmp/bakasu_apk -type f \( -iname "*arm64*" -o -iname "*aarch64*" \) -name "*.apk" | head -n 1)
-         [ -z "$APK_FILE" ] && APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" | head -n 1)
-         if [ -n "$APK_FILE" ]; then
-           cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
-         fi
-       else
-         APK_URL=$(curl -s https://api.github.com/repos/Baka-SU/BakaSU/releases | jq -r '.[0].assets[] | select((.name | endswith(".apk")) and (.name | test("arm64|aarch64"; "i"))) | .browser_download_url' | head -n 1)
-         if [ -n "$APK_URL" ] && [ "$APK_URL" != "null" ]; then
-           curl -LSs "$APK_URL" -o "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
-         fi
-       fi
-
-       ls -lh "$GITHUB_WORKSPACE/artifact_out"
-
-   - name: Upload Kernel ZIP & BakaSU Manager Bundle
-     uses: actions/upload-artifact@v4
-     with:
-       name: XtinctionKernel-BakaSU-Bundle
-       if-no-files-found: error
-       path: |
-         artifact_out/*.zip
-         artifact_out/*.apk
+          # 2. Fetch the matching arm64-v8a BakaSU Manager APK from nightly.link (with GitHub Releases fallback)
+          mkdir -p /tmp/bakasu_apk
+          if curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" -o /tmp/bakasu_apk/Manager-release.zip; then
+            unzip -o /tmp/bakasu_apk/Manager-release.zip -d /tmp/bakasu_apk/
+            APK_FILE=$(find /tmp/bakasu_apk -type f \( -iname "*arm64*" -o -iname "*aarch64*" \) -name "*.apk" | head -n 1)
+            [ -z "$APK_FILE" ] && APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" | head -n 1)
+            if [ -n "$APK_FILE" ]; then
+              cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
+            fi
+          else
+            APK_URL=$(curl -s https://api.github.com/repos/Baka-SU/BakaSU/releases | jq -r '.[0].assets[] | select((.name | endswith(".apk")) and (.name | test("arm64|aarch64"; "i"))) | .browser_download_url' | head -n 1)
+            if [ -n "$APK_URL" ] && [ "$APK_URL" != "null" ]; then
+              curl -LSs "$APK_URL" -o "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-
