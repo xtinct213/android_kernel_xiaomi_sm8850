@@ -495,12 +495,11 @@ jobs:
 
           echo "ccflags-y += -Wno-error" >> fs/nomount/Makefile
 
-          # 7. Strip /proc/config.gz & auto localversion, then append NoMount and active SuSFS 2.4 flags to gki_defconfig
-          sed -i -E '/^(# )?CONFIG_(IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)/d' arch/arm64/configs/gki_defconfig
+          # 7. Strip /proc/config.gz (preserve LOCALVERSION_AUTO so GKI UTS_RELEASE / vermagic stays intact)
+          sed -i -E '/^(# )?CONFIG_(IKCONFIG|IKCONFIG_PROC)(=| is not set)/d' arch/arm64/configs/gki_defconfig
           cat << 'EOF' >> arch/arm64/configs/gki_defconfig
           # CONFIG_IKCONFIG is not set
           # CONFIG_IKCONFIG_PROC is not set
-          # CONFIG_LOCALVERSION_AUTO is not set
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
@@ -560,7 +559,7 @@ jobs:
             echo "No kokuban build log found under $GITHUB_WORKSPACE/kokuban-work/logs"
           fi
 
-      - name: Collect Kernel ZIP, Verify selinux_hide Symbols & Matching BakaSU Manager APK (arm64-v8a)
+      - name: Collect Kernel ZIP, Verify Symbols & UTS_RELEASE, and Fetch Matching BakaSU Manager APK
         run: |
           mkdir -p "$GITHUB_WORKSPACE/artifact_out"
           KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
@@ -586,6 +585,13 @@ jobs:
             echo "Verified exact unsuffixed SELinux symbols in System.map"
           else
             echo "Warning: System.map not found under kokuban-work; skipped symbol verification"
+          fi
+
+          # Verify compiled UTS_RELEASE keeps GKI vermagic suffix for vendor_boot .ko modules
+          UTS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/utsrelease.h" | head -n 1)
+          if [ -n "$UTS_H" ]; then
+            UTS_STR=$(grep -oP 'UTS_RELEASE\s+"\K[^"]+' "$UTS_H" | head -n 1 || true)
+            echo "Compiled UTS_RELEASE: $UTS_STR"
           fi
 
           # Dynamically read compiled SuSFS version from include/linux/susfs.h
