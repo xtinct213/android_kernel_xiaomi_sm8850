@@ -1,0 +1,22 @@
+name: Inspect BakaSU selinux_hide Source
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone BakaSU and print selinux_hide files
+        run: |
+          git clone --depth=1 -b main https://github.com/Baka-SU/BakaSU.git bakasu
+          cd bakasu
+          echo "=== Matching files ==="
+          grep -rnI "selinux_hide" kernel/ || true
+          echo "=== File contents ==="
+          for f in $(grep -rlI "selinux_hide" kernel/); do
+            echo "----------------------------------------"
+            echo "FILE: $f"
+            echo "----------------------------------------"
+            cat "$f"
+          done
