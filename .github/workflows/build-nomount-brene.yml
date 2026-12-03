@@ -496,11 +496,8 @@ jobs:
 
           echo "ccflags-y += -Wno-error" >> fs/nomount/Makefile
 
-          # 7. Strip /proc/config.gz (preserve LOCALVERSION_AUTO so GKI UTS_RELEASE / vermagic stays intact)
-          sed -i -E '/^(# )?CONFIG_(IKCONFIG|IKCONFIG_PROC)(=| is not set)/d' arch/arm64/configs/gki_defconfig
+          # 7. Append NoMount and active SuSFS 2.4 flags (keep GKI IKCONFIG/IKCONFIG_PROC intact for Android VINTF boot)
           cat << 'EOF' >> arch/arm64/configs/gki_defconfig
-          # CONFIG_IKCONFIG is not set
-          # CONFIG_IKCONFIG_PROC is not set
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
