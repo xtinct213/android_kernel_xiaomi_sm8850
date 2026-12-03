@@ -34,7 +34,7 @@ jobs:
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Upgrade SuSFS + Hardening + selinux_hide Symbols + BBG + NoMount
+      - name: Clone CI Center & Upgrade SuSFS + Hardening + selinux_hide Fix + BBG + NoMount
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
@@ -468,11 +468,142 @@ jobs:
           # END_SUSFS_PRIORITY_UID_FALLBACK
           EOF
 
-          # 6. Hook arch/arm64/Makefile to deduplicate KSU_SUSFS_PRIORITY_UID_FILTER, sync flags & clean driver version
+          # 5b. Create build-time patcher for BakaSU selinux_hide_auto.c so non-KSU contexts (app_zygote, Chrome, Manager)
+          #     use native kernel SELinux transitions on Android 17 while KSU/su contexts remain hidden
+          cat << 'EOF' > scripts/patch_bakasu_selinux_hide.py
+          #!/usr/bin/env python3
+          import pathlib
+          import re
+          import sys
+
+          ksu_dir = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("KernelSU")
+          auto_c = ksu_dir / "kernel" / "feature" / "selinux_hide" / "selinux_hide_auto.c"
+          if not auto_c.exists():
+              print(f"patch_bakasu_selinux_hide: {auto_c} not found, skipping")
+              sys.exit(0)
+
+          src = auto_c.read_text(encoding="utf-8", errors="replace")
+          if "ksu_is_hidden_selinux_ctx" in src:
+              print("patch_bakasu_selinux_hide: already patched")
+              sys.exit(0)
+
+          helper_code = """static inline bool ksu_is_hidden_selinux_ctx(const char *buf, size_t size)
+          {
+              char tmp[256];
+              size_t n;
+
+              if (!buf || !size)
+                  return false;
+              n = size < sizeof(tmp) - 1 ? size : sizeof(tmp) - 1;
+              memcpy(tmp, buf, n);
+              tmp[n] = '\\0';
+              return strcmp(tmp, "su") == 0 || strstr(tmp, ":su:") != NULL ||
+                     strstr(tmp, ":ksu") != NULL || strstr(tmp, ":kernelsu") != NULL ||
+                     strstr(tmp, ":magisk") != NULL || strstr(tmp, ":adbroot") != NULL;
+          }
+
+          static ssize_t ksu_scrub_access_seqno(char *buf, ssize_t len)
+          {
+              char *seqno = buf;
+              char *end = buf + len;
+              char *seqno_end;
+              int i;
+
+              if (len <= 0 || len >= SIMPLE_TRANSACTION_LIMIT)
+                  return len;
+              for (i = 0; i < 4; i++) {
+                  seqno = memchr(seqno, ' ', end - seqno);
+                  if (!seqno)
+                      return len;
+                  seqno++;
+              }
+              seqno_end = seqno;
+              while (seqno_end < end && *seqno_end >= '0' && *seqno_end <= '9')
+                  seqno_end++;
+              if (seqno_end == seqno || seqno_end == end || *seqno_end != ' ')
+                  return len;
+              *seqno = '1';
+              memmove(seqno + 1, seqno_end, end - seqno_end);
+              len -= seqno_end - (seqno + 1);
+              buf[len] = '\\0';
+              return len;
+          }
+
+          """
+
+          m_ctx = re.search(r"^static ssize_t my_write_context\s*\(", src, flags=re.MULTILINE)
+          assert m_ctx, "Could not locate my_write_context in selinux_hide_auto.c"
+          src = src[:m_ctx.start()] + helper_code + src[m_ctx.start():]
+
+          pat_ctx = re.compile(
+              r"(static ssize_t my_write_context\s*\([^)]*\)\s*\{\s*\n)"
+              r"([ \t]*//[^\n]*\n)?"
+              r"([ \t]*if\s*\(\s*likely\s*\(\s*ksu_get_uid_t\(current_uid\(\)\)\s*<\s*10000\s*\)\s*\)\s*\{\s*\n"
+              r"[ \t]*return orig_context_write\(file,\s*buf,\s*size\);\s*\n"
+              r"[ \t]*\})",
+              flags=re.MULTILINE,
+          )
+          src, n1 = pat_ctx.subn(
+              r"\1    if (likely(ksu_get_uid_t(current_uid()) < 10000) || !ksu_selinux_hide_enabled ||\n"
+              r"        !ksu_is_hidden_selinux_ctx(buf, size)) {\n"
+              r"        return orig_context_write(file, buf, size);\n"
+              r"    }",
+              src,
+              count=1,
+          )
+          assert n1 == 1, "Failed to patch my_write_context guard"
+
+          pat_acc = re.compile(
+              r"(static ssize_t my_write_access\s*\([^)]*\)\s*\{\s*\n)"
+              r"([ \t]*//[^\n]*\n)?"
+              r"([ \t]*if\s*\(\s*likely\s*\(\s*ksu_get_uid_t\(current_uid\(\)\)\s*<\s*10000\s*\)\s*\)\s*\{\s*\n"
+              r"[ \t]*return orig_access_write\(file,\s*buf,\s*size\);\s*\n"
+              r"[ \t]*\})",
+              flags=re.MULTILINE,
+          )
+          src, n2 = pat_acc.subn(
+              r"\1    if (likely(ksu_get_uid_t(current_uid()) < 10000) || !ksu_selinux_hide_enabled) {\n"
+              r"        return orig_access_write(file, buf, size);\n"
+              r"    }\n"
+              r"    if (!ksu_is_hidden_selinux_ctx(buf, size)) {\n"
+              r"        return ksu_scrub_access_seqno(buf, orig_access_write(file, buf, size));\n"
+              r"    }",
+              src,
+              count=1,
+          )
+          assert n2 == 1, "Failed to patch my_write_access guard"
+
+          pat_proc = re.compile(
+              r"(int\s+__nocfi\s+ksu_handle_selinux_setprocattr\s*\([^)]*\)\s*\n(?:#[^\n]*\n)*\{\s*\n)"
+              r"([ \t]*if\s*\(\s*likely\s*\(\s*ksu_get_uid_t\(current_uid\(\)\)\s*<\s*10000\s*\)\s*\)\s*\{\s*\n"
+              r"[ \t]*goto call_orig;\s*\n"
+              r"[ \t]*\})",
+              flags=re.MULTILINE,
+          )
+          src, n3 = pat_proc.subn(
+              r"\1    if (likely(ksu_get_uid_t(current_uid()) < 10000) || !ksu_selinux_hide_enabled ||\n"
+              r"        !ksu_is_hidden_selinux_ctx(value, size)) {\n"
+              r"        goto call_orig;\n"
+              r"    }",
+              src,
+              count=1,
+          )
+          assert n3 == 1, "Failed to patch ksu_handle_selinux_setprocattr guard"
+
+          auto_c.write_text(src, encoding="utf-8")
+          print("patch_bakasu_selinux_hide: patched selinux_hide_auto.c successfully")
+          EOF
+          chmod +x scripts/patch_bakasu_selinux_hide.py
+
+          # 6. Hook arch/arm64/Makefile to deduplicate KSU_SUSFS_PRIORITY_UID_FILTER, sync flags,
+          #    clean driver version & patch BakaSU's selinux_hide_auto.c for Android 17 app_zygote compatibility
           cat << 'EOF' >> arch/arm64/Makefile
 
-          # Sync BakaSU with SuSFS Priority UID Filter and clean KernelSU driver version string
+          # Sync BakaSU with SuSFS Priority UID Filter, patch selinux_hide_auto.c & clean driver version string
           _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
+            if [ -f "$(srctree)/scripts/patch_bakasu_selinux_hide.py" ]; then \
+              python3 "$(srctree)/scripts/patch_bakasu_selinux_hide.py" "$(srctree)/KernelSU" >&2 || true; \
+            fi; \
             if grep -q "BEGIN_SUSFS_PRIORITY_UID_FALLBACK" "$(srctree)/fs/nomount/Kconfig" 2>/dev/null && \
                grep -rq "config KSU_SUSFS_PRIORITY_UID_FILTER" "$(srctree)/KernelSU" 2>/dev/null; then \
               sed -i '/# BEGIN_SUSFS_PRIORITY_UID_FALLBACK/,/# END_SUSFS_PRIORITY_UID_FALLBACK/d' "$(srctree)/fs/nomount/Kconfig" 2>/dev/null || true; \
@@ -515,7 +646,7 @@ jobs:
 
           # 8. Remove any stray patch backup files, stage ONLY the new/combined files, and verify 0 duplicates
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
-          git add fs security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          git add fs scripts/patch_bakasu_selinux_hide.py security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
           echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
           git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
           cd ..
@@ -557,7 +688,7 @@ jobs:
             echo "No kokuban build log found under $GITHUB_WORKSPACE/kokuban-work/logs"
           fi
 
-      - name: Collect Kernel ZIP, Verify Symbols & UTS_RELEASE, and Fetch Matching BakaSU Manager APK
+      - name: Collect Kernel ZIP, Verify Symbols & selinux_hide Patch, and Fetch Matching BakaSU Manager APK
         run: |
           mkdir -p "$GITHUB_WORKSPACE/artifact_out"
           KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
@@ -567,6 +698,17 @@ jobs:
             echo "Compiled with BakaSU version code: $KSU_VER ($(git -C "$KSU_DIR" log -1 --oneline))"
           else
             KSU_VER="latest"
+          fi
+
+          # Verify BakaSU selinux_hide_auto.c was patched for Android 17 app_zygote compatibility
+          AUTO_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c" | head -n 1)
+          if [ -n "$AUTO_C" ]; then
+            if grep -q "ksu_is_hidden_selinux_ctx" "$AUTO_C"; then
+              echo "Verified BakaSU selinux_hide_auto.c patched with ksu_is_hidden_selinux_ctx"
+            else
+              echo "ERROR: BakaSU selinux_hide_auto.c was NOT patched!"
+              exit 1
+            fi
           fi
 
           # Verify exact unsuffixed SELinux symbols in System.map (fail fast if Clang/LTO cloned them)
