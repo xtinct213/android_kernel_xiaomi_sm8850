@@ -34,7 +34,7 @@ jobs:
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Upgrade SuSFS + Hardening + selinux_hide Fix + BBG + NoMount
+      - name: Clone CI Center & Upgrade SuSFS + Hardening + Native BakaSU selinux_hide + BBG + NoMount
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
@@ -50,9 +50,12 @@ jobs:
           #        override mi17_sm8850 repo to dedicated fork & inject BBG in projects.json,
           #        apply XtinctionKernel branding (without touching -dirty in ci_center),
           #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
+          #        strip SuSFS 2.4 experimental selinux_hide hunks from hooks.c & selinuxfs.c so BakaSU uses
+          #        its own backup_sepolicy selinux_hide_auto.c (fixing Android 17 app_zygote -EINVAL crashes),
+          #        keep SuSFS avc.c, status.c, and services.c latest_granting spoofing intact,
           #        extend kernel/kallsyms.c hiding to nomount & bbg_,
           #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
-          #        and export selinux_hide target functions as non-static noinline __used
+          #        and export all selinux_hide_auto.c target symbols cleanly without LTO suffixing
           FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
           import json, os, pathlib, re, subprocess
 
@@ -313,14 +316,9 @@ jobs:
               services_path.write_text(src[:fn_start] + new_fn + src[fn_end:], encoding="utf-8")
               print("Patched security/selinux/ss/services.c to hide adbroot from app UIDs (>= 10000)")
 
-          def patch_services_export_selinux_hide_symbols(services_path):
-              src = services_path.read_text(encoding="utf-8", errors="replace")
-              targets = [
-                  ("void", "context_struct_compute_av"),
-                  ("int", "string_to_context_struct"),
-                  ("int", "context_struct_to_string"),
-              ]
-              for ret_type, fn_name in targets:
+          def export_static_functions(file_path, targets):
+              src = file_path.read_text(encoding="utf-8", errors="replace")
+              for ret_type, fn_name, required in targets:
                   fwd_pat = re.compile(
                       rf"^static\s+({ret_type}\s+{fn_name}\s*\([^;{{}}]*\)\s*;)",
                       flags=re.MULTILINE,
@@ -328,7 +326,7 @@ jobs:
                   src, fwd_n = fwd_pat.subn(r"\1", src)
 
                   if re.search(rf"^noinline\s+__used\s+{ret_type}\s+{fn_name}\s*\(", src, flags=re.MULTILINE):
-                      print(f"{fn_name} already exported as noinline __used")
+                      print(f"{fn_name} already exported as noinline __used in {file_path}")
                       continue
 
                   def_pat = re.compile(
@@ -337,7 +335,9 @@ jobs:
                   )
                   m = def_pat.search(src)
                   if not m:
-                      print(f"Warning: static definition of {fn_name} not found in {services_path}")
+                      if required:
+                          raise AssertionError(f"Required static function {fn_name} not found in {file_path}")
+                      print(f"Warning: static definition of {fn_name} not found in {file_path}")
                       continue
                   sig, brace = m.group(1), m.group(2)
                   has_proto = fwd_n > 0 or bool(
@@ -345,8 +345,34 @@ jobs:
                   )
                   proto = "" if has_proto else f"{sig};\n"
                   src = src[:m.start()] + f"{proto}noinline __used {sig}{brace}" + src[m.end():]
-                  print(f"Promoted {fn_name} in {services_path} to non-static noinline __used")
-              services_path.write_text(src, encoding="utf-8")
+                  print(f"Promoted {fn_name} in {file_path} to non-static noinline __used")
+              file_path.write_text(src, encoding="utf-8")
+
+          def export_selinuxfs_symbols(selinuxfs_path):
+              src = selinuxfs_path.read_text(encoding="utf-8", errors="replace")
+              patterns = [
+                  (
+                      "write_op",
+                      re.compile(
+                          r"^static\s+(ssize_t\s*\(\*(?:const\s+)?write_op\[\]\)\s*\([^;{}=]*\))\s*=\s*\{",
+                          flags=re.MULTILINE,
+                      ),
+                  ),
+                  (
+                      "sel_handle_status_ops",
+                      re.compile(
+                          r"^static\s+((?:const\s+)?struct\s+file_operations\s+sel_handle_status_ops)\s*=\s*\{",
+                          flags=re.MULTILINE,
+                      ),
+                  ),
+              ]
+              for sym_name, pat in patterns:
+                  m = pat.search(src)
+                  assert m, f"Could not locate static {sym_name} in {selinuxfs_path}"
+                  decl = m.group(1)
+                  src = src[:m.start()] + f"extern {decl};\n__used {decl} = {{" + src[m.end():]
+                  print(f"Promoted {sym_name} in {selinuxfs_path} to non-static __used")
+              selinuxfs_path.write_text(src, encoding="utf-8")
 
           patch_rel = "kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
           old_map, new_map = {}, {}
@@ -371,12 +397,16 @@ jobs:
           assert len(mi17_blocks) >= 25, f"Expected >=25 blocks, got {len(mi17_blocks)}"
 
           hook_files = {"fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c"}
+          strip_susfs_selinux_hide_files = {"security/selinux/hooks.c", "security/selinux/selinuxfs.c"}
 
           kept_blocks = []
           existing_fnames = set()
           services_handled = False
           for fname, block in mi17_blocks:
               existing_fnames.add(fname)
+              if fname in strip_susfs_selinux_hide_files:
+                  print(f"Stripped SuSFS selinux_hide hunks from {fname} (switching to native BakaSU selinux_hide_auto.c)")
+                  continue
               if fname == "fs/Makefile":
                   subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
@@ -400,7 +430,12 @@ jobs:
                   )
                   services_file = pathlib.Path("kernel_prep/security/selinux/ss/services.c")
                   patch_services_hide_adbroot(services_file)
-                  patch_services_export_selinux_hide_symbols(services_file)
+                  export_static_functions(services_file, [
+                      ("void", "context_struct_compute_av", True),
+                      ("void", "security_dump_masked_av", True),
+                      ("int", "string_to_context_struct", True),
+                      ("int", "context_struct_to_string", False),
+                  ])
                   services_handled = True
                   continue
               if fname == "kernel/sys.c":
@@ -435,10 +470,28 @@ jobs:
           if not services_handled:
               services_file = pathlib.Path("kernel_prep/security/selinux/ss/services.c")
               patch_services_hide_adbroot(services_file)
-              patch_services_export_selinux_hide_symbols(services_file)
+              export_static_functions(services_file, [
+                  ("void", "context_struct_compute_av", True),
+                  ("void", "security_dump_masked_av", True),
+                  ("int", "string_to_context_struct", True),
+                  ("int", "context_struct_to_string", False),
+              ])
+
+          # Export required SELinux symbols in stock hooks.c & selinuxfs.c for BakaSU selinux_hide_auto.c
+          export_static_functions(pathlib.Path("kernel_prep/security/selinux/hooks.c"), [
+              ("int", "inode_doinit_with_dentry", True),
+              ("int", "selinux_inode_setxattr", True),
+              ("int", "selinux_setprocattr", True),
+          ])
+          export_selinuxfs_symbols(pathlib.Path("kernel_prep/security/selinux/selinuxfs.c"))
 
           for fname, new_block in new_map.items():
-              if fname not in existing_fnames and fname not in old_map and fname not in hook_files:
+              if (
+                  fname not in existing_fnames
+                  and fname not in old_map
+                  and fname not in hook_files
+                  and fname not in strip_susfs_selinux_hide_files
+              ):
                   res = subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
                       input=new_block.encode(), capture_output=True
@@ -468,8 +521,7 @@ jobs:
           # END_SUSFS_PRIORITY_UID_FALLBACK
           EOF
 
-          # 5b. Create build-time patcher for BakaSU selinux_hide_auto.c so non-KSU contexts (app_zygote, Chrome, Manager)
-          #     use native kernel SELinux transitions on Android 17 while KSU/su contexts remain hidden
+          # 5b. Patch BakaSU's selinux_hide_auto.c so ROM-baked adbroot is also hidden when selinux_hide is enabled
           cat << 'EOF' > scripts/patch_bakasu_selinux_hide.py
           #!/usr/bin/env python3
           import pathlib
@@ -483,123 +535,28 @@ jobs:
               sys.exit(0)
 
           src = auto_c.read_text(encoding="utf-8", errors="replace")
-          if "ksu_is_hidden_selinux_ctx" in src:
-              print("patch_bakasu_selinux_hide: already patched")
+          if '"adbroot"' in src:
+              print("patch_bakasu_selinux_hide: adbroot already hidden in selinux_hide_auto.c")
               sys.exit(0)
 
-          helper_code = """static inline bool ksu_is_hidden_selinux_ctx(const char *buf, size_t size)
-          {
-              char tmp[256];
-              size_t n;
-
-              if (!buf || !size)
-                  return false;
-              n = size < sizeof(tmp) - 1 ? size : sizeof(tmp) - 1;
-              memcpy(tmp, buf, n);
-              tmp[n] = '\\0';
-              return strcmp(tmp, "su") == 0 || strstr(tmp, ":su:") != NULL ||
-                     strstr(tmp, ":ksu") != NULL || strstr(tmp, ":kernelsu") != NULL ||
-                     strstr(tmp, ":magisk") != NULL || strstr(tmp, ":adbroot") != NULL;
-          }
-
-          static ssize_t ksu_scrub_access_seqno(char *buf, ssize_t len)
-          {
-              char *seqno = buf;
-              char *end = buf + len;
-              char *seqno_end;
-              int i;
-
-              if (len <= 0 || len >= SIMPLE_TRANSACTION_LIMIT)
-                  return len;
-              for (i = 0; i < 4; i++) {
-                  seqno = memchr(seqno, ' ', end - seqno);
-                  if (!seqno)
-                      return len;
-                  seqno++;
-              }
-              seqno_end = seqno;
-              while (seqno_end < end && *seqno_end >= '0' && *seqno_end <= '9')
-                  seqno_end++;
-              if (seqno_end == seqno || seqno_end == end || *seqno_end != ' ')
-                  return len;
-              *seqno = '1';
-              memmove(seqno + 1, seqno_end, end - seqno_end);
-              len -= seqno_end - (seqno + 1);
-              buf[len] = '\\0';
-              return len;
-          }
-
-          """
-
-          m_ctx = re.search(r"^static ssize_t my_write_context\s*\(", src, flags=re.MULTILINE)
-          assert m_ctx, "Could not locate my_write_context in selinux_hide_auto.c"
-          src = src[:m_ctx.start()] + helper_code + src[m_ctx.start():]
-
-          pat_ctx = re.compile(
-              r"(static ssize_t my_write_context\s*\([^)]*\)\s*\{\s*\n)"
-              r"([ \t]*//[^\n]*\n)?"
-              r"([ \t]*if\s*\(\s*likely\s*\(\s*ksu_get_uid_t\(current_uid\(\)\)\s*<\s*10000\s*\)\s*\)\s*\{\s*\n"
-              r"[ \t]*return orig_context_write\(file,\s*buf,\s*size\);\s*\n"
-              r"[ \t]*\})",
-              flags=re.MULTILINE,
+          # Reject ROM-baked adbroot in both string_to_context_struct() and backup_string_to_context_struct()
+          pat = re.compile(
+              r"(typdatum\s*=\s*symtab_search\(&pol->p_types,\s*scontextp\);\s*\n"
+              r"[ \t]*if\s*\(!typdatum\s*\|\|\s*typdatum->attribute)(\))"
           )
-          src, n1 = pat_ctx.subn(
-              r"\1    if (likely(ksu_get_uid_t(current_uid()) < 10000) || !ksu_selinux_hide_enabled ||\n"
-              r"        !ksu_is_hidden_selinux_ctx(buf, size)) {\n"
-              r"        return orig_context_write(file, buf, size);\n"
-              r"    }",
-              src,
-              count=1,
-          )
-          assert n1 == 1, "Failed to patch my_write_context guard"
-
-          pat_acc = re.compile(
-              r"(static ssize_t my_write_access\s*\([^)]*\)\s*\{\s*\n)"
-              r"([ \t]*//[^\n]*\n)?"
-              r"([ \t]*if\s*\(\s*likely\s*\(\s*ksu_get_uid_t\(current_uid\(\)\)\s*<\s*10000\s*\)\s*\)\s*\{\s*\n"
-              r"[ \t]*return orig_access_write\(file,\s*buf,\s*size\);\s*\n"
-              r"[ \t]*\})",
-              flags=re.MULTILINE,
-          )
-          src, n2 = pat_acc.subn(
-              r"\1    if (likely(ksu_get_uid_t(current_uid()) < 10000) || !ksu_selinux_hide_enabled) {\n"
-              r"        return orig_access_write(file, buf, size);\n"
-              r"    }\n"
-              r"    if (!ksu_is_hidden_selinux_ctx(buf, size)) {\n"
-              r"        return ksu_scrub_access_seqno(buf, orig_access_write(file, buf, size));\n"
-              r"    }",
-              src,
-              count=1,
-          )
-          assert n2 == 1, "Failed to patch my_write_access guard"
-
-          pat_proc = re.compile(
-              r"(int\s+__nocfi\s+ksu_handle_selinux_setprocattr\s*\([^)]*\)\s*\n(?:#[^\n]*\n)*\{\s*\n)"
-              r"([ \t]*if\s*\(\s*likely\s*\(\s*ksu_get_uid_t\(current_uid\(\)\)\s*<\s*10000\s*\)\s*\)\s*\{\s*\n"
-              r"[ \t]*goto call_orig;\s*\n"
-              r"[ \t]*\})",
-              flags=re.MULTILINE,
-          )
-          src, n3 = pat_proc.subn(
-              r"\1    if (likely(ksu_get_uid_t(current_uid()) < 10000) || !ksu_selinux_hide_enabled ||\n"
-              r"        !ksu_is_hidden_selinux_ctx(value, size)) {\n"
-              r"        goto call_orig;\n"
-              r"    }",
-              src,
-              count=1,
-          )
-          assert n3 == 1, "Failed to patch ksu_handle_selinux_setprocattr guard"
+          src, n = pat.subn(r'\1 || !strcmp(scontextp, "adbroot")\2', src)
+          assert n >= 2, f"Expected >=2 p_types checks in selinux_hide_auto.c, patched {n}"
 
           auto_c.write_text(src, encoding="utf-8")
-          print("patch_bakasu_selinux_hide: patched selinux_hide_auto.c successfully")
+          print(f"patch_bakasu_selinux_hide: hid adbroot at {n} site(s) in selinux_hide_auto.c")
           EOF
           chmod +x scripts/patch_bakasu_selinux_hide.py
 
           # 6. Hook arch/arm64/Makefile to deduplicate KSU_SUSFS_PRIORITY_UID_FILTER, sync flags,
-          #    clean driver version & patch BakaSU's selinux_hide_auto.c for Android 17 app_zygote compatibility
+          #    clean driver version & apply adbroot hiding to BakaSU's selinux_hide_auto.c
           cat << 'EOF' >> arch/arm64/Makefile
 
-          # Sync BakaSU with SuSFS Priority UID Filter, patch selinux_hide_auto.c & clean driver version string
+          # Sync BakaSU with SuSFS Priority UID Filter, hide adbroot in selinux_hide_auto.c & clean driver version string
           _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
             if [ -f "$(srctree)/scripts/patch_bakasu_selinux_hide.py" ]; then \
               python3 "$(srctree)/scripts/patch_bakasu_selinux_hide.py" "$(srctree)/KernelSU" >&2 || true; \
@@ -646,7 +603,7 @@ jobs:
 
           # 8. Remove any stray patch backup files, stage ONLY the new/combined files, and verify 0 duplicates
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
-          git add fs scripts/patch_bakasu_selinux_hide.py security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          git add fs scripts/patch_bakasu_selinux_hide.py security/selinux/hooks.c security/selinux/selinuxfs.c security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
           echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
           git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
           cd ..
@@ -655,10 +612,13 @@ jobs:
           python3 - << 'PYEOF'
           import re
           with open("ci_center/configs/susfs/mi17_sm8850.patch", "r", encoding="utf-8") as f:
-              files = [m.group(1).strip() for m in re.finditer(r"^--- a/([^\t\r\n]+)", f.read(), flags=re.MULTILINE)]
+              patch_text = f.read()
+          files = [m.group(1).strip() for m in re.finditer(r"^--- a/([^\t\r\n]+)", patch_text, flags=re.MULTILINE)]
           dups = [x for x in set(files) if files.count(x) > 1]
           print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
           assert not dups, f"Duplicate files in patch: {dups}"
+          assert "ksu_selinux_hide_running" not in patch_text, "SuSFS selinux_hide hooks still present in mi17_sm8850.patch!"
+          print("Confirmed SuSFS selinux_hide hooks stripped; BakaSU will compile native selinux_hide_auto.c")
           PYEOF
 
       - name: Configure Git auth for fork
@@ -688,7 +648,7 @@ jobs:
             echo "No kokuban build log found under $GITHUB_WORKSPACE/kokuban-work/logs"
           fi
 
-      - name: Collect Kernel ZIP, Verify Symbols & selinux_hide Patch, and Fetch Matching BakaSU Manager APK
+      - name: Collect Kernel ZIP, Verify Native selinux_hide & Symbols, and Fetch Matching BakaSU Manager APK
         run: |
           mkdir -p "$GITHUB_WORKSPACE/artifact_out"
           KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
@@ -700,29 +660,45 @@ jobs:
             KSU_VER="latest"
           fi
 
-          # Verify BakaSU selinux_hide_auto.c was patched for Android 17 app_zygote compatibility
+          # Verify SuSFS selinux_hide hooks are absent in compiled tree (so BakaSU compiled selinux_hide_auto.c)
+          HOOKS_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/security/selinux/hooks.c" | head -n 1)
+          if [ -n "$HOOKS_C" ]; then
+            if grep -q "ksu_selinux_hide_running" "$HOOKS_C"; then
+              echo "ERROR: ksu_selinux_hide_running still found in $HOOKS_C (BakaSU compiled selinux_hide_susfs.c instead of selinux_hide_auto.c)!"
+              exit 1
+            fi
+            echo "Verified stock hooks.c active (no ksu_selinux_hide_running) -> BakaSU compiled native selinux_hide_auto.c"
+          fi
+
+          # Verify BakaSU selinux_hide_auto.c hides ROM-baked adbroot
           AUTO_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c" | head -n 1)
           if [ -n "$AUTO_C" ]; then
-            if grep -q "ksu_is_hidden_selinux_ctx" "$AUTO_C"; then
-              echo "Verified BakaSU selinux_hide_auto.c patched with ksu_is_hidden_selinux_ctx"
+            if grep -q '"adbroot"' "$AUTO_C"; then
+              echo "Verified BakaSU selinux_hide_auto.c patched to hide adbroot"
             else
-              echo "ERROR: BakaSU selinux_hide_auto.c was NOT patched!"
+              echo "ERROR: BakaSU selinux_hide_auto.c was NOT patched for adbroot!"
               exit 1
             fi
           fi
 
-          # Verify exact unsuffixed SELinux symbols in System.map (fail fast if Clang/LTO cloned them)
+          # Verify exact unsuffixed SELinux symbols in System.map (fail fast if Clang/LTO inlined or suffixed them)
           SYS_MAP=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name "System.map" | head -n 1)
           if [ -n "$SYS_MAP" ]; then
-            echo "=== SELinux symbols for selinux_hide in System.map ==="
-            grep -E ' (context_struct_compute_av|string_to_context_struct|context_struct_to_string)(\.|$)' "$SYS_MAP" || true
-            for sym in context_struct_compute_av string_to_context_struct; do
+            echo "=== SELinux symbols for selinux_hide_auto.c in System.map ==="
+            grep -E ' (context_struct_compute_av|security_dump_masked_av|string_to_context_struct|inode_doinit_with_dentry|selinux_setprocattr|selinux_inode_setxattr|write_op|sel_handle_status_ops)(\.|$)' "$SYS_MAP" || true
+            for sym in context_struct_compute_av security_dump_masked_av string_to_context_struct inode_doinit_with_dentry selinux_setprocattr selinux_inode_setxattr; do
               if ! grep -Eq " [tT] ${sym}$" "$SYS_MAP"; then
-                echo "ERROR: Exact unsuffixed symbol '${sym}' missing from System.map (compiler-cloned symbol will break selinux_hide)!"
+                echo "ERROR: Exact unsuffixed function symbol '${sym}' missing from System.map!"
                 exit 1
               fi
             done
-            echo "Verified exact unsuffixed SELinux symbols in System.map"
+            for sym in write_op sel_handle_status_ops; do
+              if ! grep -Eq " [rRdD] ${sym}$" "$SYS_MAP"; then
+                echo "ERROR: Exact unsuffixed data symbol '${sym}' missing from System.map!"
+                exit 1
+              fi
+            done
+            echo "Verified all exact unsuffixed SELinux symbols in System.map"
           else
             echo "Warning: System.map not found under kokuban-work; skipped symbol verification"
           fi
