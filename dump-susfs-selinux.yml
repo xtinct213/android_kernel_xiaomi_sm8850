@@ -1,0 +1,28 @@
+name: Dump SuSFS SELinux Hooks
+
+on:
+  workflow_dispatch:
+
+jobs:
+  dump-susfs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dump SuSFS security/selinux patches
+        run: |
+          git clone --depth=1 -b gki-android16-6.12 https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
+          python3 - << 'PYEOF'
+          import pathlib, re
+
+          for label, path in [
+              ("SUSFS_UPSTREAM", "susfs/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"),
+              ("CI_CENTER_MI17", "ci_center/configs/susfs/mi17_sm8850.patch"),
+          ]:
+              print(f"================ {label} ================")
+              text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+              print(f"Contains ksu_selinux_hide_running: {'ksu_selinux_hide_running' in text}")
+              for part in re.split(r"(?=^--- a/)", text, flags=re.MULTILINE):
+                  m = re.match(r"^--- a/([^\t\r\n]+)", part)
+                  if m and m.group(1).strip().startswith("security/selinux/"):
+                      print(part)
+          PYEOF
