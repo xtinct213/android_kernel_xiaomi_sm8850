@@ -7,16 +7,22 @@ jobs:
   inspect:
     runs-on: ubuntu-latest
     steps:
-      - name: Clone BakaSU and print selinux_hide files
+      - name: Dump SuSFS security/selinux patch hunks
         run: |
-          git clone --depth=1 -b main https://github.com/Baka-SU/BakaSU.git bakasu
-          cd bakasu
-          echo "=== Matching files ==="
-          grep -rnI "selinux_hide" kernel/ || true
-          echo "=== File contents ==="
-          for f in $(grep -rlI "selinux_hide" kernel/); do
-            echo "----------------------------------------"
-            echo "FILE: $f"
-            echo "----------------------------------------"
-            cat "$f"
-          done
+          git clone --depth=1 -b gki-android16-6.12 https://gitlab.com/simonpunk/susfs4ksu.git susfs
+          git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
+          python3 - << 'PYEOF'
+          import pathlib, re
+
+          def dump_selinux_blocks(label, patch_path):
+              print(f"================ {label}: {patch_path} ================")
+              text = pathlib.Path(patch_path).read_text(encoding="utf-8", errors="replace")
+              parts = re.split(r"(?=^--- a/)", text, flags=re.MULTILINE)
+              for part in parts:
+                  m = re.match(r"^--- a/([^\t\r\n]+)", part)
+                  if m and m.group(1).strip().startswith("security/selinux/"):
+                      print(part)
+
+          dump_selinux_blocks("SUSFS_UPSTREAM", "susfs/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch")
+          dump_selinux_blocks("CI_CENTER_MI17", "ci_center/configs/susfs/mi17_sm8850.patch")
+          PYEOF
