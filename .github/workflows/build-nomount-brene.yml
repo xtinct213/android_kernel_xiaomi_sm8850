@@ -521,7 +521,7 @@ jobs:
           # END_SUSFS_PRIORITY_UID_FALLBACK
           EOF
 
-          # 5b. Patch BakaSU's selinux_hide_auto.c so ROM-baked adbroot is also hidden when selinux_hide is enabled
+          # 5b. Patch BakaSU's selinux_hide_auto.c to hide ROM-baked adbroot and mask ROM-baked shell -> su transition
           cat << 'EOF' > scripts/patch_bakasu_selinux_hide.py
           #!/usr/bin/env python3
           import pathlib
@@ -535,20 +535,41 @@ jobs:
               sys.exit(0)
 
           src = auto_c.read_text(encoding="utf-8", errors="replace")
-          if '"adbroot"' in src:
+          changed = False
+
+          # 1. Reject ROM-baked adbroot in string_to_context_struct() and backup_string_to_context_struct()
+          if '"adbroot"' not in src:
+              pat_adb = re.compile(
+                  r"(typdatum\s*=\s*symtab_search\(&pol->p_types,\s*scontextp\);\s*\n"
+                  r"[ \t]*if\s*\(!typdatum\s*\|\|\s*typdatum->attribute)(\))"
+              )
+              src, n_adb = pat_adb.subn(r'\1 || !strcmp(scontextp, "adbroot")\2', src)
+              assert n_adb >= 2, f"Expected >=2 p_types checks in selinux_hide_auto.c, patched {n_adb}"
+              changed = True
+              print(f"patch_bakasu_selinux_hide: hid adbroot at {n_adb} site(s) in selinux_hide_auto.c")
+          else:
               print("patch_bakasu_selinux_hide: adbroot already hidden in selinux_hide_auto.c")
-              sys.exit(0)
 
-          # Reject ROM-baked adbroot in both string_to_context_struct() and backup_string_to_context_struct()
-          pat = re.compile(
-              r"(typdatum\s*=\s*symtab_search\(&pol->p_types,\s*scontextp\);\s*\n"
-              r"[ \t]*if\s*\(!typdatum\s*\|\|\s*typdatum->attribute)(\))"
-          )
-          src, n = pat.subn(r'\1 || !strcmp(scontextp, "adbroot")\2', src)
-          assert n >= 2, f"Expected >=2 p_types checks in selinux_hide_auto.c, patched {n}"
+          # 2. Mask ROM-baked shell -> su access rule in my_write_access() for app UIDs (>= 10000)
+          if '":su:"' not in src:
+              pat_access = re.compile(
+                  r"(?P<indent>[ \t]*)(?P<stmt>length\s*=\s*scnprintf\s*\(\s*buf,\s*SIMPLE_TRANSACTION_LIMIT,\s*\"%x %x %x %x %u %x\",\s*avd\.allowed\b)"
+              )
+              src, n_su = pat_access.subn(
+                  r'\g<indent>if (strstr(scon, ":shell:") && strstr(tcon, ":su:"))\n'
+                  r'\g<indent>    avd.allowed = 0;\n'
+                  r'\g<indent>\g<stmt>',
+                  src,
+                  count=1,
+              )
+              assert n_su == 1, f"Expected 1 my_write_access scnprintf site in selinux_hide_auto.c, patched {n_su}"
+              changed = True
+              print("patch_bakasu_selinux_hide: masked shell -> su transition in my_write_access()")
+          else:
+              print("patch_bakasu_selinux_hide: shell -> su already masked in selinux_hide_auto.c")
 
-          auto_c.write_text(src, encoding="utf-8")
-          print(f"patch_bakasu_selinux_hide: hid adbroot at {n} site(s) in selinux_hide_auto.c")
+          if changed:
+              auto_c.write_text(src, encoding="utf-8")
           EOF
           chmod +x scripts/patch_bakasu_selinux_hide.py
 
@@ -670,13 +691,13 @@ jobs:
             echo "Verified stock hooks.c active (no ksu_selinux_hide_running) -> BakaSU compiled native selinux_hide_auto.c"
           fi
 
-          # Verify BakaSU selinux_hide_auto.c hides ROM-baked adbroot
+          # Verify BakaSU selinux_hide_auto.c hides ROM-baked adbroot and masks shell -> su
           AUTO_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c" | head -n 1)
           if [ -n "$AUTO_C" ]; then
-            if grep -q '"adbroot"' "$AUTO_C"; then
-              echo "Verified BakaSU selinux_hide_auto.c patched to hide adbroot"
+            if grep -q '"adbroot"' "$AUTO_C" && grep -q '":su:"' "$AUTO_C"; then
+              echo "Verified BakaSU selinux_hide_auto.c patched to hide adbroot and mask shell -> su"
             else
-              echo "ERROR: BakaSU selinux_hide_auto.c was NOT patched for adbroot!"
+              echo "ERROR: BakaSU selinux_hide_auto.c missing adbroot or shell -> su patch!"
               exit 1
             fi
           fi
