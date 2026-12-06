@@ -61,6 +61,7 @@ jobs:
           #        its own backup_sepolicy selinux_hide_auto.c (fixing Android 17 app_zygote -EINVAL crashes),
           #        keep SuSFS avc.c, status.c, and services.c latest_granting spoofing intact,
           #        extend kernel/kallsyms.c hiding to nomount (and bbg_ when enabled),
+          #        fix upstream SuSFS undeclared 'p' in scripts/kallsyms.c if present,
           #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
           #        and export all selinux_hide_auto.c target symbols cleanly without LTO suffixing
           FORK_REPO="$FORK_REPO" ENABLE_BBG="$ENABLE_BBG" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
@@ -250,6 +251,28 @@ jobs:
                           "new_l": new_l, "new_l_str": new_l_str, "tail": tail, "body": body, "raw": h
                       })
               return header, hunks
+
+          def fix_scripts_kallsyms_p(block):
+              m_for = re.search(r"^\+[ \t]*for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;", block, flags=re.MULTILINE)
+              if not m_for:
+                  return block
+              preceding = block[max(0, m_for.start() - 1200):m_for.start()]
+              if re.search(r"\*\s*p\s*;", preceding):
+                  return block
+              p_decl = (
+                  "const char * const *p"
+                  if re.search(r"const\s+char\s*\*\s*(?:const\s+)?ksu_susfs_prefixes", block)
+                  else "char * const *p"
+              )
+              fixed, n_fix = re.subn(
+                  r"(^\+[ \t]*)for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;",
+                  rf"\1for ({p_decl} = ksu_susfs_prefixes;",
+                  block,
+                  flags=re.MULTILINE,
+              )
+              if n_fix:
+                  print(f"Fixed upstream SuSFS undeclared 'p' in scripts/kallsyms.c ({n_fix} site(s))")
+              return fixed
 
           def merge_sys_c_priority_hunks(base_block, new_block, repo_dir):
               if not new_block:
@@ -466,6 +489,8 @@ jobs:
                   if res.returncode == 0:
                       print(f"Upgraded {fname} in-place in mi17_sm8850.patch to SuSFS {latest_susfs_sha[:7]}")
                       block = new_map[fname]
+              if fname == "scripts/kallsyms.c":
+                  block = fix_scripts_kallsyms_p(block)
               if fname == "kernel/kallsyms.c" and '"susfs"' in block and '"nomount"' not in block:
                   new_lines = []
                   n_rep = 0
@@ -510,6 +535,8 @@ jobs:
                   and fname not in hook_files
                   and fname not in strip_susfs_selinux_hide_files
               ):
+                  if fname == "scripts/kallsyms.c":
+                      new_block = fix_scripts_kallsyms_p(new_block)
                   res = subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
                       input=new_block.encode(), capture_output=True
