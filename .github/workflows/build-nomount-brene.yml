@@ -60,7 +60,7 @@ jobs:
           #        strip SuSFS 2.4 experimental selinux_hide hunks from hooks.c & selinuxfs.c so BakaSU uses
           #        its own backup_sepolicy selinux_hide_auto.c (fixing Android 17 app_zygote -EINVAL crashes),
           #        keep SuSFS avc.c, status.c, and services.c latest_granting spoofing intact,
-          #        extend kernel/kallsyms.c hiding to nomount & bbg_,
+          #        extend kernel/kallsyms.c hiding to nomount (and bbg_ when enabled),
           #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
           #        and export all selinux_hide_auto.c target symbols cleanly without LTO suffixing
           FORK_REPO="$FORK_REPO" ENABLE_BBG="$ENABLE_BBG" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
@@ -469,18 +469,20 @@ jobs:
               if fname == "kernel/kallsyms.c" and '"susfs"' in block and '"nomount"' not in block:
                   new_lines = []
                   n_rep = 0
+                  repl = (
+                      r'(strstr(\1, "susfs") || strstr(\1, "nomount") || strstr(\1, "bbg_"))'
+                      if enable_bbg
+                      else r'(strstr(\1, "susfs") || strstr(\1, "nomount"))'
+                  )
                   for line in block.splitlines(keepends=True):
                       if line.startswith("+") and not line.startswith("+++"):
-                          line, c = re.subn(
-                              r'strstr\(([^,()]+),\s*"susfs"\)',
-                              r'(strstr(\1, "susfs") || strstr(\1, "nomount") || strstr(\1, "bbg_"))',
-                              line,
-                          )
+                          line, c = re.subn(r'strstr\(([^,()]+),\s*"susfs"\)', repl, line)
                           n_rep += c
                       new_lines.append(line)
                   if n_rep:
                       block = "".join(new_lines)
-                      print(f"Extended kernel/kallsyms.c symbol hiding ({n_rep} site(s)) to cover nomount and bbg_")
+                      covered = "nomount and bbg_" if enable_bbg else "nomount"
+                      print(f"Extended kernel/kallsyms.c symbol hiding ({n_rep} site(s)) to cover {covered}")
               kept_blocks.append([fname, block])
 
           if not services_handled:
@@ -668,12 +670,12 @@ jobs:
         working-directory: ci_center
         run: |
           chmod +x ./kokuban
-          BBG_ARGS=()
           if [ "$ENABLE_BBG" = "true" ]; then
             echo "Building WITH Baseband-Guard (--with-bbg)"
-            BBG_ARGS+=(--with-bbg)
+            BBG_ARGS=(--with-bbg)
           else
-            echo "Building WITHOUT Baseband-Guard (Canoe WebUI X compatible)"
+            echo "Building WITHOUT Baseband-Guard (--no-bbg, Canoe WebUI X compatible)"
+            BBG_ARGS=(--no-bbg)
           fi
           ./kokuban build mi17_sm8850 bakasu bakasu \
             --with-susfs \
@@ -768,7 +770,7 @@ jobs:
             echo "=== Compiled KSU / SuSFS / NoMount / BBG / Hardening flags ==="
             grep -E '^(# )?CONFIG_(KSU|KSU_SUSFS|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
             if [ "$ENABLE_BBG" != "true" ]; then
-              if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD)=y' "$BUILD_CFG"; then
+              if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD)=y|^CONFIG_LSM=.*baseband_guard' "$BUILD_CFG"; then
                 echo "ERROR: Baseband-Guard was still compiled into .config despite ENABLE_BBG=false!"
                 exit 1
               fi
