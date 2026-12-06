@@ -656,7 +656,15 @@ jobs:
           dups = [x for x in set(files) if files.count(x) > 1]
           print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
           assert not dups, f"Duplicate files in patch: {dups}"
-          assert "ksu_selinux_hide_running" not in patch_text, "SuSFS selinux_hide hooks still present in mi17_sm8850.patch!"
+          if "ksu_selinux_hide_running" in patch_text:
+              for part in re.split(r"(?=^--- (?:a/|/dev/null))", patch_text, flags=re.MULTILINE):
+                  if "ksu_selinux_hide_running" in part:
+                      m = re.match(r"^--- a/([^\t\r\n]+)", part) or re.search(r"^\+\+\+ b/([^\t\r\n]+)", part, flags=re.MULTILINE)
+                      print(f"=== Found ksu_selinux_hide_running in: {m.group(1).strip() if m else '<unknown>'} ===")
+                      for line in part.splitlines():
+                          if "ksu_selinux_hide" in line or line.startswith("@@ "):
+                              print(line)
+              raise AssertionError("SuSFS selinux_hide hooks still present in mi17_sm8850.patch!")
           print("Confirmed SuSFS selinux_hide hooks stripped; BakaSU will compile native selinux_hide_auto.c")
           PYEOF
 
