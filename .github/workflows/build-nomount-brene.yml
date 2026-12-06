@@ -1,12 +1,19 @@
-name: Build SM8850 (Latest BakaSU + Latest SuSFS + BBG + BRENE + NoMount + Manager APK)
+name: Build SM8850 (Latest BakaSU + Latest SuSFS + NoBBG + BRENE + NoMount + Manager APK)
 
 on:
   workflow_dispatch:
+    inputs:
+      enable_bbg:
+        description: "Enable Baseband-Guard (Keep OFF/false for gbl_root_canoe WebUI X)"
+        required: false
+        default: false
+        type: boolean
 
 env:
   FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
   KBUILD_BUILD_USER: "XtinctionKernel"
   KBUILD_BUILD_HOST: "build-host"
+  ENABLE_BBG: ${{ inputs.enable_bbg && 'true' || 'false' }}
 
 jobs:
   build-kernel:
@@ -34,7 +41,7 @@ jobs:
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Upgrade SuSFS + Hardening + Native BakaSU selinux_hide + BBG + NoMount
+      - name: Clone CI Center & Upgrade SuSFS + Hardening + Native BakaSU selinux_hide + NoMount (Canoe WebUI Ready)
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
@@ -47,7 +54,7 @@ jobs:
           BAKASU_LATEST_SHA=$(git -C bakasu_latest rev-parse HEAD)
 
           # 2 & 3. Upgrade pinned SuSFS ref in ci_center,
-          #        override mi17_sm8850 repo to dedicated fork & inject BBG in projects.json,
+          #        override mi17_sm8850 repo to dedicated fork & disable BBG by default in projects.json (for Canoe WebUI X),
           #        apply XtinctionKernel branding (without touching -dirty in ci_center),
           #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
           #        strip SuSFS 2.4 experimental selinux_hide hunks from hooks.c & selinuxfs.c so BakaSU uses
@@ -56,10 +63,11 @@ jobs:
           #        extend kernel/kallsyms.c hiding to nomount & bbg_,
           #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
           #        and export all selinux_hide_auto.c target symbols cleanly without LTO suffixing
-          FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
+          FORK_REPO="$FORK_REPO" ENABLE_BBG="$ENABLE_BBG" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
           import json, os, pathlib, re, subprocess
 
           fork_repo = os.environ["FORK_REPO"]
+          enable_bbg = os.environ.get("ENABLE_BBG", "false").lower() == "true"
           latest_susfs_sha = os.environ["SUSFS_LATEST_SHA"]
           latest_bakasu_sha = os.environ["BAKASU_LATEST_SHA"]
           ci_root = pathlib.Path("ci_center")
@@ -167,7 +175,7 @@ jobs:
                   if updated != orig:
                       p.write_text(updated, encoding="utf-8")
 
-          # Override mi17_sm8850 repo to dedicated fork, ensure latest BakaSU ref, and enable BBG
+          # Override mi17_sm8850 repo to dedicated fork, ensure latest BakaSU ref, and configure BBG per ENABLE_BBG
           if projects_path.exists():
               pdata = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
               projects_root = pdata.get("projects") if isinstance(pdata.get("projects"), dict) else pdata
@@ -178,20 +186,28 @@ jobs:
                       mi17_cfg["repo"] = fork_repo
                       changed = True
                       print(f"Overrode mi17_sm8850 repo in projects.json -> {fork_repo}")
-                  if (
-                      not mi17_cfg.get("bbg")
-                      or (isinstance(mi17_cfg.get("bbg"), dict) and not mi17_cfg["bbg"].get("setup_url"))
-                  ):
-                      bbg_template = None
-                      for _, pcfg in projects_root.items():
-                          if isinstance(pcfg, dict) and isinstance(pcfg.get("bbg"), dict) and pcfg["bbg"].get("setup_url"):
-                              bbg_template = dict(pcfg["bbg"])
-                              break
-                      if not bbg_template:
-                          bbg_template = {"setup_url": "https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh"}
-                      mi17_cfg["bbg"] = bbg_template
-                      changed = True
-                      print(f"Enabled Baseband-Guard for mi17_sm8850 in projects.json: {bbg_template}")
+                  if enable_bbg:
+                      if (
+                          not mi17_cfg.get("bbg")
+                          or (isinstance(mi17_cfg.get("bbg"), dict) and not mi17_cfg["bbg"].get("setup_url"))
+                      ):
+                          bbg_template = None
+                          for _, pcfg in projects_root.items():
+                              if isinstance(pcfg, dict) and isinstance(pcfg.get("bbg"), dict) and pcfg["bbg"].get("setup_url"):
+                                  bbg_template = dict(pcfg["bbg"])
+                                  break
+                          if not bbg_template:
+                              bbg_template = {"setup_url": "https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh"}
+                          mi17_cfg["bbg"] = bbg_template
+                          changed = True
+                          print(f"Enabled Baseband-Guard for mi17_sm8850 in projects.json: {bbg_template}")
+                  else:
+                      if "bbg" in mi17_cfg:
+                          mi17_cfg.pop("bbg", None)
+                          changed = True
+                          print("Removed Baseband-Guard from mi17_sm8850 in projects.json (Canoe WebUI X compatible)")
+                      else:
+                          print("Confirmed Baseband-Guard absent for mi17_sm8850 in projects.json (Canoe WebUI X compatible)")
                   if changed:
                       projects_path.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8")
 
@@ -648,13 +664,20 @@ jobs:
             url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${FORK_REPO}".insteadOf \
             "https://github.com/${FORK_REPO}"
 
-      - name: Build Kernel via Kokuban CI Center (with BBG)
+      - name: Build Kernel via Kokuban CI Center (NoBBG Default for Canoe WebUI X)
         working-directory: ci_center
         run: |
           chmod +x ./kokuban
+          BBG_ARGS=()
+          if [ "$ENABLE_BBG" = "true" ]; then
+            echo "Building WITH Baseband-Guard (--with-bbg)"
+            BBG_ARGS+=(--with-bbg)
+          else
+            echo "Building WITHOUT Baseband-Guard (Canoe WebUI X compatible)"
+          fi
           ./kokuban build mi17_sm8850 bakasu bakasu \
             --with-susfs \
-            --with-bbg \
+            "${BBG_ARGS[@]}" \
             --no-hybridmount \
             --local-root "$GITHUB_WORKSPACE/kokuban-work"
 
@@ -743,7 +766,14 @@ jobs:
           BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
           if [ -n "$BUILD_CFG" ]; then
             echo "=== Compiled KSU / SuSFS / NoMount / BBG / Hardening flags ==="
-            grep -E '^(# )?CONFIG_(KSU|KSU_SUSFS|NOMOUNT|BBG|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
+            grep -E '^(# )?CONFIG_(KSU|KSU_SUSFS|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
+            if [ "$ENABLE_BBG" != "true" ]; then
+              if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD)=y' "$BUILD_CFG"; then
+                echo "ERROR: Baseband-Guard was still compiled into .config despite ENABLE_BBG=false!"
+                exit 1
+              fi
+              echo "Verified Baseband-Guard is NOT enabled in .config -> Canoe WebUI X partition writes allowed"
+            fi
           fi
           COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
           if [ -n "$COMPILE_H" ]; then
@@ -751,9 +781,11 @@ jobs:
             grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
           fi
 
-          # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG tags in the filename
+          # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG/NoBBG tag in the filename
+          BBG_TAG="NoBBG"
+          [ "$ENABLE_BBG" = "true" ] && BBG_TAG="BBG"
           find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-BBG-NoMount.zip" \;
+            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${BBG_TAG}-NoMount.zip" \;
 
           # 2. Fetch the matching arm64-v8a BakaSU Manager APK from nightly.link (with GitHub Releases fallback)
           mkdir -p /tmp/bakasu_apk
