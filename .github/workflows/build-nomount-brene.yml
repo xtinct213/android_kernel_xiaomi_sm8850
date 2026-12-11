@@ -50,7 +50,8 @@ jobs:
           #        override mi17_sm8850 repo to dedicated fork & ensure BBG is absent in projects.json,
           #        apply XtinctionKernel branding (without touching -dirty in ci_center),
           #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
-          #        strip only selinux_hide hunks from hooks.c & selinuxfs.c so BakaSU uses native selinux_hide_auto.c,
+          #        strip selinux_hide hunks and their dependent hook-table hunks from hooks.c & selinuxfs.c
+          #        so BakaSU uses native selinux_hide_auto.c without undeclared wrapper symbols,
           #        harden both compile-time scripts/kallsyms.c (substring strstr + nomount) and runtime kernel/kallsyms.c,
           #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
           #        and export all selinux_hide_auto.c target symbols cleanly without LTO suffixing
@@ -246,19 +247,31 @@ jobs:
                       if n_fix:
                           print(f"Fixed upstream SuSFS undeclared 'p' in scripts/kallsyms.c ({n_fix} site(s))")
 
-              # 2. Switch prefix-only strncmp() to substring strstr() (fixes simonpunk/susfs4ksu#57 __func__.susfs_* leak)
-              src, n_sub1 = re.subn(
-                  r"!\s*strncmp\s*\(\s*(\w+)\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)",
-                  r"strstr(\1, *p)",
-                  src,
-              )
-              src, n_sub2 = re.subn(
-                  r"strncmp\s*\(\s*(\w+)\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*==\s*0",
-                  r"strstr(\1, *p)",
-                  src,
-              )
-              if n_sub1 + n_sub2:
-                  print(f"Upgraded scripts/kallsyms.c symbol filter to substring strstr() ({n_sub1 + n_sub2} site(s))")
+              # 2. Switch prefix-only strncmp() in the ksu_susfs_prefixes check to substring strstr()
+              m_arr = re.search(r"(ksu_susfs_prefixes\s*\[\s*\]\s*=\s*\{)([^}]*)(\};)", src, flags=re.DOTALL)
+              search_start = m_arr.end() if m_arr else 0
+              m_use = re.search(r"ksu_susfs_prefixes", src[search_start:])
+              if m_use:
+                  win_start = search_start + m_use.start()
+                  win_end = min(len(src), win_start + 600)
+                  window = src[win_start:win_end]
+                  new_window, n_sub1 = re.subn(
+                      r"!\s*strncmp\s*\(\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,\s*strlen\s*\(\s*\2\s*\)\s*\)",
+                      r"strstr(\1, \2)",
+                      window,
+                  )
+                  new_window, n_sub2 = re.subn(
+                      r"strncmp\s*\(\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,\s*strlen\s*\(\s*\2\s*\)\s*\)\s*==\s*0",
+                      r"strstr(\1, \2)",
+                      new_window,
+                  )
+                  if n_sub1 + n_sub2:
+                      src = src[:win_start] + new_window + src[win_end:]
+                      print(f"Upgraded scripts/kallsyms.c symbol filter to substring strstr() ({n_sub1 + n_sub2} site(s))")
+                  elif "strstr(" in window:
+                      print("scripts/kallsyms.c already uses substring strstr() for ksu_susfs_prefixes")
+                  else:
+                      print(f"Warning: unexpected ksu_susfs_prefixes filter in scripts/kallsyms.c:\n{window[:260]}")
 
               # 3. Strip nomount at compile time too
               if '"nomount"' not in src and "ksu_susfs_prefixes" in src:
@@ -278,16 +291,59 @@ jobs:
                   file_path.write_text(src, encoding="utf-8")
 
           def apply_filtered_selinux_block(fname, base_block, new_block, repo_dir):
+              def extract_added_symbols(hunk_body):
+                  syms = set()
+                  for line in hunk_body.splitlines():
+                      if not line.startswith("+") or line.startswith("+++"):
+                          continue
+                      code = line[1:].strip()
+                      m_sym = re.match(
+                          r"^(?:static\s+|noinline\s+|__used\s+|const\s+|extern\s+)*"
+                          r"(?:struct\s+\w+\s*\*?|void|int|long|ssize_t|size_t|bool|unsigned\s+\w+|char\s*\*?)\s*\*?\s*"
+                          r"([A-Za-z_]\w*)\s*[\(\[=]",
+                          code,
+                      )
+                      if m_sym:
+                          name = m_sym.group(1)
+                          if name not in {"if", "for", "while", "switch", "return", "sizeof", "unlikely", "likely"}:
+                              syms.add(name)
+                  return syms
+
               def build_filtered(block):
                   if not block:
                       return "", 0, 0
                   hdr, hunks = split_hunks(block)
-                  kept, dropped = [], []
-                  for h in hunks:
-                      if re.search(r"selinux_hide", h["raw"], flags=re.IGNORECASE):
-                          dropped.append(h)
-                      else:
-                          kept.append(h)
+                  dropped_idx = set()
+
+                  # Pass 1: drop hunks directly referencing selinux_hide or SuSFS handle_selinux_*/handle_sel_* wrappers
+                  for i, h in enumerate(hunks):
+                      if re.search(r"selinux_hide|handle_selinux_|handle_sel_", h["raw"], flags=re.IGNORECASE):
+                          dropped_idx.add(i)
+
+                  # Pass 2: fixed-point closure — also drop any hunk referencing symbols defined in stripped hunks
+                  changed = True
+                  while changed:
+                      changed = False
+                      dropped_syms = set()
+                      for i in dropped_idx:
+                          dropped_syms.update(extract_added_symbols(hunks[i]["body"]))
+                      if not dropped_syms:
+                          break
+                      sym_pat = re.compile(r"\b(?:" + "|".join(re.escape(s) for s in dropped_syms) + r")\b")
+                      for i, h in enumerate(hunks):
+                          if i not in dropped_idx:
+                              added_lines = "\n".join(
+                                  l[1:] for l in h["body"].splitlines()
+                                  if l.startswith("+") and not l.startswith("+++")
+                              )
+                              if sym_pat.search(added_lines):
+                                  dropped_idx.add(i)
+                                  changed = True
+
+                  kept = [h for i, h in enumerate(hunks) if i not in dropped_idx]
+                  dropped_count = len(dropped_idx)
+
+                  # Drop include/comment-only hunks if no code hunks remain
                   if kept and all(
                       all(
                           not l.startswith("+") or l.startswith("+++") or re.match(r"^\+\s*(?:#|$|/\*|\*)", l)
@@ -295,10 +351,10 @@ jobs:
                       )
                       for h in kept
                   ):
-                      dropped.extend(kept)
+                      dropped_count += len(kept)
                       kept = []
                   if not kept:
-                      return "", 0, len(dropped)
+                      return "", 0, dropped_count
                   out = [hdr]
                   cum_delta = 0
                   for h in kept:
@@ -307,7 +363,7 @@ jobs:
                       new_part = f"+{new_s},{h['new_l']}" if h["new_l_str"] is not None else f"+{new_s}"
                       out.append(f"@@ {old_part} {new_part} @@{h['tail']}\n{h['body']}")
                       cum_delta += (h["new_l"] - h["old_l"])
-                  return "".join(out), len(kept), len(dropped)
+                  return "".join(out), len(kept), dropped_count
 
               candidates = []
               if new_block and new_block != base_block:
@@ -318,7 +374,7 @@ jobs:
               for label, blk in candidates:
                   filtered_diff, n_kept, n_dropped = build_filtered(blk)
                   if n_kept == 0:
-                      print(f"Stripped all {n_dropped} selinux_hide hunk(s) from {fname} ({label}; switching to native BakaSU selinux_hide_auto.c)")
+                      print(f"Stripped all {n_dropped} selinux_hide/dependent hunk(s) from {fname} ({label}; switching to native BakaSU selinux_hide_auto.c)")
                       return
                   res = subprocess.run(
                       ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward"],
@@ -338,7 +394,7 @@ jobs:
                               add_incs = "".join(f"{inc}\n" for inc in dict.fromkeys(needed_incs) if inc not in fsrc)
                               if add_incs:
                                   fpath.write_text(fsrc[:m_inc.start()] + add_incs + fsrc[m_inc.start():], encoding="utf-8")
-                      print(f"Filtered {fname} ({label}): stripped {n_dropped} selinux_hide hunk(s), retained {n_kept} non-selinux_hide hunk(s)")
+                      print(f"Filtered {fname} ({label}): stripped {n_dropped} selinux_hide/dependent hunk(s), retained {n_kept} non-selinux_hide hunk(s)")
                       return
                   else:
                       print(f"Warning: filtered {fname} ({label}) --dry-run failed: {res.stderr.decode(errors='replace').strip()}")
@@ -797,7 +853,7 @@ jobs:
           for part in re.split(r"(?=^--- (?:a/|/dev/null))", patch_text, flags=re.MULTILINE):
               m = re.match(r"^--- a/([^\t\r\n]+)", part) or re.search(r"^\+\+\+ b/([^\t\r\n]+)", part, flags=re.MULTILINE)
               fname = m.group(1).strip() if m else ""
-              if fname.startswith("security/selinux/") and "ksu_selinux_hide_running" in part:
+              if fname.startswith("security/selinux/") and re.search(r"ksu_selinux_hide_running|handle_selinux_", part):
                   selinux_offending.append(fname)
           assert not selinux_offending, f"SuSFS selinux_hide hooks still present in security/selinux/: {selinux_offending}"
           print("Confirmed SuSFS selinux_hide hooks stripped from security/selinux/; BakaSU will compile native selinux_hide_auto.c")
