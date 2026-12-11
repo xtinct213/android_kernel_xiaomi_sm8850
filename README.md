@@ -17,7 +17,7 @@ Custom Linux **6.12.69** (Android 16 GKI) kernel fork for the **Xiaomi 17 Pro Ma
 * **SuSFS v2.4.0:** Integrated SuSFS v2.4.0 root-hiding framework, including `PRIORITY_UID_FILTER` hunks merged into `kernel/sys.c` to prevent UID and process enumeration leaks.
 * **NoMount (BRENE Stack):** Replaces Hybrid Mount with **NoMount** to minimize mount-table exposure and pair cleanly with BRENE / BreZygisk setups.
 * **SELinux `adbroot` Hiding:** Dynamically patches `security/selinux/ss/services.c` during compilation to conceal `adbroot` SELinux context traces.
-* **Baseband-Guard (BBG):** Enforces write protection on critical modem and baseband partitions.
+* ~~**Baseband-Guard (BBG):** Enforces write protection on critical modem and baseband partitions.~~ (No longer added since I am using gbl-canoe exploit for integrity)
 * **Clean Release Versioning:** Strips `-dirty` localversion suffixes during CI builds for clean kernel version reporting.
 
 ## Automated Build Workflow
