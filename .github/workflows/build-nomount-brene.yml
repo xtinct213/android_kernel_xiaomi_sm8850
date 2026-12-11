@@ -247,31 +247,50 @@ jobs:
                       if n_fix:
                           print(f"Fixed upstream SuSFS undeclared 'p' in scripts/kallsyms.c ({n_fix} site(s))")
 
-              # 2. Switch prefix-only strncmp() in the ksu_susfs_prefixes check to substring strstr()
+              # 2. Switch exact-match strcmp() or prefix-only strncmp() in the ksu_susfs_prefixes loop to substring strstr()
               m_arr = re.search(r"(ksu_susfs_prefixes\s*\[\s*\]\s*=\s*\{)([^}]*)(\};)", src, flags=re.DOTALL)
               search_start = m_arr.end() if m_arr else 0
               m_use = re.search(r"ksu_susfs_prefixes", src[search_start:])
               if m_use:
                   win_start = search_start + m_use.start()
-                  win_end = min(len(src), win_start + 600)
+                  raw_window = src[win_start:min(len(src), win_start + 600)]
+                  m_ret = re.search(r"return\s+true\s*;", raw_window)
+                  win_end = win_start + (m_ret.end() if m_ret else len(raw_window))
                   window = src[win_start:win_end]
                   new_window, n_sub1 = re.subn(
                       r"!\s*strncmp\s*\(\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,\s*strlen\s*\(\s*\2\s*\)\s*\)",
                       r"strstr(\1, \2)",
                       window,
+                      count=1,
                   )
                   new_window, n_sub2 = re.subn(
                       r"strncmp\s*\(\s*([^,\n]+?)\s*,\s*([^,\n]+?)\s*,\s*strlen\s*\(\s*\2\s*\)\s*\)\s*==\s*0",
                       r"strstr(\1, \2)",
                       new_window,
+                      count=1,
                   )
-                  if n_sub1 + n_sub2:
+                  new_window, n_sub3 = re.subn(
+                      r"!\s*strcmp\s*\(\s*([^,\n]+?)\s*,\s*([^,\n)]+?)\s*\)",
+                      r"strstr(\1, \2)",
+                      new_window,
+                      count=1,
+                  )
+                  new_window, n_sub4 = re.subn(
+                      r"strcmp\s*\(\s*([^,\n]+?)\s*,\s*([^,\n)]+?)\s*\)\s*==\s*0",
+                      r"strstr(\1, \2)",
+                      new_window,
+                      count=1,
+                  )
+                  total_subs = n_sub1 + n_sub2 + n_sub3 + n_sub4
+                  if total_subs:
                       src = src[:win_start] + new_window + src[win_end:]
-                      print(f"Upgraded scripts/kallsyms.c symbol filter to substring strstr() ({n_sub1 + n_sub2} site(s))")
+                      print(f"Upgraded scripts/kallsyms.c symbol filter to substring strstr() ({total_subs} site(s))")
                   elif "strstr(" in window:
                       print("scripts/kallsyms.c already uses substring strstr() for ksu_susfs_prefixes")
                   else:
-                      print(f"Warning: unexpected ksu_susfs_prefixes filter in scripts/kallsyms.c:\n{window[:260]}")
+                      raise AssertionError(
+                          f"Could not upgrade ksu_susfs_prefixes filter in scripts/kallsyms.c to strstr():\n{window}"
+                      )
 
               # 3. Strip nomount at compile time too
               if '"nomount"' not in src and "ksu_susfs_prefixes" in src:
