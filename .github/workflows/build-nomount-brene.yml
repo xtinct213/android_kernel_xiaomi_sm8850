@@ -1518,11 +1518,15 @@ jobs:
 
           # 8. Verify compiled UTS_RELEASE, SuSFS version, stock AOSP build identity & zero BBG
           UTS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/utsrelease.h" -print -quit)
-          [ -n "$UTS_H" ] && echo "Compiled UTS_RELEASE: $(grep -m1 -oP 'UTS_RELEASE\s+"\K[^"]+' "$UTS_H" || true)"
+          if [ -n "$UTS_H" ]; then
+            echo "Compiled UTS_RELEASE: $(grep -m1 -oP 'UTS_RELEASE\s+"\K[^"]+' "$UTS_H" || true)"
+          fi
 
           SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" -print -quit)
           SUSFS_VER=""
-          [ -n "$SUSFS_H" ] && SUSFS_VER=$(grep -m1 -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" || true)
+          if [ -n "$SUSFS_H" ]; then
+            SUSFS_VER=$(grep -m1 -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" || true)
+          fi
           SUSFS_VER=${SUSFS_VER:-latest}
           echo "Compiled with SuSFS version: $SUSFS_VER"
 
@@ -1541,7 +1545,7 @@ jobs:
           if [ -n "$COMPILE_H" ]; then
             echo "=== Compiled kernel build identity ==="
             grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
-            if ! grep -q 'LINUX_COMPILE_BY "build-user"' "$COMPILE_H" || ! grep -q 'LINUX_COMPILE_HOST "build-host"' "$COMPILE_H"; then
+            if ! grep -Eq 'LINUX_COMPILE_BY[[:space:]]+"build-user"' "$COMPILE_H" || ! grep -Eq 'LINUX_COMPILE_HOST[[:space:]]+"build-host"' "$COMPILE_H"; then
               echo "ERROR: Kernel build identity was overwritten instead of build-user@build-host!"
               exit 1
             fi
@@ -1588,9 +1592,16 @@ jobs:
 
           # 10. Copy compiled AnyKernel3 ZIP
           APP_TAG="PublicMgr"
-          [ "$BUILD_PRIVATE_MANAGER" = "true" ] && APP_TAG="PrivateMgr"
-          find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${APP_TAG}-NoMount.zip" \;
+          if [ "$BUILD_PRIVATE_MANAGER" = "true" ]; then
+            APP_TAG="PrivateMgr"
+          fi
+          KERNEL_ZIP=$(find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" -print -quit)
+          if [ -z "$KERNEL_ZIP" ]; then
+            echo "ERROR: No compiled kernel ZIP found under $GITHUB_WORKSPACE/kokuban-work/artifacts!"
+            find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -maxdepth 4 || true
+            exit 1
+          fi
+          cp -v "$KERNEL_ZIP" "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${APP_TAG}-NoMount.zip"
 
           # 11. Fetch public arm64-v8a BakaSU Manager APK ONLY if build_private_manager=false
           if [ "$BUILD_PRIVATE_MANAGER" != "true" ]; then
@@ -1598,8 +1609,12 @@ jobs:
             if curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" -o /tmp/bakasu_apk/Manager-release.zip; then
               unzip -o /tmp/bakasu_apk/Manager-release.zip -d /tmp/bakasu_apk/
               APK_FILE=$(find /tmp/bakasu_apk -type f \( -iname "*arm64*" -o -iname "*aarch64*" \) -name "*.apk" -print -quit)
-              [ -z "$APK_FILE" ] && APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" -print -quit)
-              [ -n "$APK_FILE" ] && cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
+              if [ -z "$APK_FILE" ]; then
+                APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" -print -quit)
+              fi
+              if [ -n "$APK_FILE" ]; then
+                cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
+              fi
             fi
           fi
 
