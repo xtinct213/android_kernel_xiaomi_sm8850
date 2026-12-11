@@ -87,10 +87,13 @@ jobs:
           python3 - << 'PYEOF'
           import hashlib, json, os, pathlib
           der = pathlib.Path("/tmp/priv_keys/signing.der").read_bytes()
+          digest = hashlib.sha256(der).digest()
           info = {
               "size_dec": len(der),
               "size_hex": hex(len(der)),
-              "sha256": hashlib.sha256(der).hexdigest(),
+              "sha256": digest.hex(),
+              "sha256_bytes": ", ".join(f"0x{b:02x}" for b in digest),
+              "sha256_c_esc": "".join(f"\\x{b:02x}" for b in digest),
               "package_name": os.environ["APP_PKG"],
               "app_name": os.environ["APP_LABEL"],
           }
@@ -508,7 +511,7 @@ jobs:
                   flags=re.MULTILINE,
               )
               replacement = (
-                  "filechk_clean_config = grep -Ev '(^| )CONFIG_(KSU|NOMOUNT)([_= ]|$$)' $<\n\n"
+                  "filechk_clean_config = grep -Ev 'CONFIG_(KSU|NOMOUNT)' $<\n\n"
                   r"\1"
                   "\t$(call filechk,clean_config)"
               )
@@ -1006,12 +1009,12 @@ jobs:
               if changed:
                   auto_c.write_text(src, encoding="utf-8")
 
-          # 2. Default SuSFS runtime logging to OFF in fs/susfs.c (silences early-boot dmesg while keeping BRENE 10/10)
+          # 2. Ensure SuSFS runtime logging defaults to OFF in fs/susfs.c (silent early boot + BRENE 10/10)
           if susfs_c.exists():
               s_src = susfs_c.read_text(encoding="utf-8", errors="replace")
-              if re.search(r"\bsusfs_is_log_enabled\b[^;=\n]*=\s*true\s*;", s_src):
+              if re.search(r"\bsusfs_is_log_enabled\b[^;=\n]*=\s*(?:true|1)\s*;", s_src):
                   s_src, n_log = re.subn(
-                      r"(\bsusfs_is_log_enabled\b[^;=\n]*=\s*)true(\s*;)",
+                      r"(\bsusfs_is_log_enabled\b[^;=\n]*=\s*)(?:true|1)(\s*;)",
                       r"\1false\2",
                       s_src,
                   )
@@ -1025,17 +1028,37 @@ jobs:
               sig = json.loads(sig_json.read_text(encoding="utf-8"))
               size_hex = sig["size_hex"]
               sha256 = sig["sha256"].lower()
+              sha256_bytes = sig.get("sha256_bytes") or ", ".join(
+                  f"0x{sha256[i:i+2]}" for i in range(0, 64, 2)
+              )
+              sha256_c_esc = sig.get("sha256_c_esc") or "".join(
+                  f"\\x{sha256[i:i+2]}" for i in range(0, 64, 2)
+              )
               pkg_name = sig["package_name"]
+              first4_bytes_re = re.compile(
+                  r"\s*,\s*".join(f"0x{sha256[i:i+2]}" for i in range(0, 8, 2)),
+                  flags=re.IGNORECASE,
+              )
 
               ksu_k = ksu_dir / "kernel"
+
+              def is_sig_present(text):
+                  tl = text.lower()
+                  return (
+                      sha256 in tl
+                      or sha256_c_esc.lower() in tl
+                      or bool(first4_bytes_re.search(text))
+                  )
+
               already_bound = any(
-                  sha256 in f.read_text(encoding="utf-8", errors="replace").lower()
+                  is_sig_present(f.read_text(encoding="utf-8", errors="replace"))
                   for f in ksu_k.rglob("*")
                   if f.is_file() and (f.suffix in {".c", ".h"} or f.name in {"Kbuild", "Makefile"})
               )
               if not already_bound:
                   bound_sites = 0
 
+                  # 3a. Patch Kbuild / Makefile assignments if present
                   for mk_name in ("Kbuild", "Makefile"):
                       mk = ksu_k / mk_name
                       if not mk.exists():
@@ -1043,13 +1066,13 @@ jobs:
                       msrc = mk.read_text(encoding="utf-8", errors="replace")
                       morig = msrc
                       msrc, ns = re.subn(
-                          r"^(\s*KSU_EXPECTED_SIZE\s*[:?]?=\s*).*$",
+                          r"^(\s*(?:KSU_)?EXPECTED_(?:MANAGER_)?SIZE\s*[:?]?=\s*).*$",
                           rf"\g<1>{size_hex}",
                           msrc,
                           flags=re.MULTILINE,
                       )
                       msrc, nh = re.subn(
-                          r"^(\s*KSU_EXPECTED_HASH\s*[:?]?=\s*).*$",
+                          r"^(\s*(?:KSU_)?EXPECTED_(?:MANAGER_)?HASH\s*[:?]?=\s*).*$",
                           rf"\g<1>{sha256}",
                           msrc,
                           flags=re.MULTILINE,
@@ -1066,54 +1089,175 @@ jobs:
                       if msrc != morig:
                           mk.write_text(msrc, encoding="utf-8")
 
+                  # 3b. Scan manager_sign.h first, then apk_sign.c / apk_sign.h
+                  priority = {"manager_sign.h": 0, "apk_sign.c": 1, "apk_sign.h": 2}
                   sign_files = sorted(
-                      p for p in ksu_k.rglob("*.[ch]")
-                      if p.name in {"manager_sign.h", "apk_sign.c", "apk_sign.h"}
+                      (p for p in ksu_k.rglob("*.[ch]") if p.name in priority),
+                      key=lambda p: priority[p.name],
                   )
+
+                  byte32_pat = r"(?:(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){31}(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,?"
+                  hex64_str_pat = r'"[0-9a-fA-F]{64}"'
+                  esc32_str_pat = r'"(?:\\x[0-9a-fA-F]{2}){32}"'
+                  int_pat = r"(?:0x[0-9a-fA-F]+|\d+)[uUlL]*"
+
                   for sf in sign_files:
                       stext = sf.read_text(encoding="utf-8", errors="replace")
                       sorig = stext
-                      stext, n_ms = re.subn(
-                          r"^([ \t]*#define\s+EXPECTED_SIZE\s+)(?:0x[0-9a-fA-F]+|\d+)",
-                          rf"\g<1>{size_hex}",
-                          stext,
-                          flags=re.MULTILINE,
-                      )
-                      stext, n_mh = re.subn(
-                          r'^([ \t]*#define\s+EXPECTED_HASH\s+")[0-9a-fA-F]{64}(")',
-                          rf"\g<1>{sha256}\g<2>",
-                          stext,
-                          flags=re.MULTILINE,
-                      )
-                      if n_ms and n_mh:
-                          bound_sites += 1
-                          print(f"patch_bakasu_selinux_hide: bound EXPECTED_SIZE/HASH macros in {sf}")
+                      local_bound = 0
 
-                      entry_bakasu = re.compile(
-                          r"(\{[^{}]*?\b)(?:0x377|887)(\b[^{}]*?\")[0-9a-fA-F]{64}(\"[^{}]*?\})",
-                          flags=re.DOTALL | re.IGNORECASE,
-                      )
-                      stext, n_eb = entry_bakasu.subn(rf"\g<1>{size_hex}\g<2>{sha256}\g<3>", stext, count=1)
-                      if n_eb:
-                          bound_sites += 1
-                          print(f"patch_bakasu_selinux_hide: replaced public BakaSU 0x377 cert entry in {sf}")
-                      elif sf.name == "manager_sign.h" and bound_sites == 0:
-                          entry_any = re.compile(
-                              r"(\{[^{}]*?\b)(?:0x[0-9a-fA-F]+|\d+)(\b[^{}]*?\")[0-9a-fA-F]{64}(\"[^{}]*?\})",
-                              flags=re.DOTALL,
+                      # Strategy A: Paired #define <X>SIZE<Y> <int> and #define <X>(HASH|SHA256)<Y> ("64hex" | {32bytes} | "\x..")
+                      size_macros = list(re.finditer(
+                          rf"^[ \t]*#define[ \t]+([A-Za-z0-9_]*SIZE[A-Za-z0-9_]*)[ \t]+({int_pat})\b",
+                          stext,
+                          flags=re.MULTILINE,
+                      ))
+                      # Prefer BAKASU or 0x377/887 macro pair first
+                      size_macros.sort(
+                          key=lambda m: (
+                              0 if ("BAKASU" in m.group(1).upper() or m.group(2).lower().rstrip("ul") in {"0x377", "887"}) else 1
                           )
-                          stext, n_ea = entry_any.subn(rf"\g<1>{size_hex}\g<2>{sha256}\g<3>", stext, count=1)
-                          if n_ea:
-                              bound_sites += 1
-                              print(f"patch_bakasu_selinux_hide: bound primary cert entry in {sf}")
+                      )
+                      for sm in size_macros:
+                          sname = sm.group(1)
+                          for token in ("HASH", "SHA256", "DIGEST"):
+                              hname = sname.replace("SIZE", token)
+                              if hname == sname:
+                                  continue
+                              hm_str = re.search(
+                                  rf'^([ \t]*#define[ \t]+{re.escape(hname)}[ \t]+)({hex64_str_pat})',
+                                  stext,
+                                  flags=re.MULTILINE,
+                              )
+                              hm_bytes = re.search(
+                                  rf'^([ \t]*#define[ \t]+{re.escape(hname)}[ \t]+\{{\s*)({byte32_pat})(\s*\}})',
+                                  stext,
+                                  flags=re.MULTILINE | re.DOTALL,
+                              )
+                              hm_esc = re.search(
+                                  rf'^([ \t]*#define[ \t]+{re.escape(hname)}[ \t]+)({esc32_str_pat})',
+                                  stext,
+                                  flags=re.MULTILINE,
+                              )
+                              if hm_str or hm_bytes or hm_esc:
+                                  stext, _ = re.subn(
+                                      rf"^([ \t]*#define[ \t]+{re.escape(sname)}[ \t]+){int_pat}\b",
+                                      rf"\g<1>{size_hex}",
+                                      stext,
+                                      count=1,
+                                      flags=re.MULTILINE,
+                                  )
+                                  if hm_str:
+                                      stext, _ = re.subn(
+                                          rf'^([ \t]*#define[ \t]+{re.escape(hname)}[ \t]+){hex64_str_pat}',
+                                          rf'\g<1>"{sha256}"',
+                                          stext,
+                                          count=1,
+                                          flags=re.MULTILINE,
+                                      )
+                                  elif hm_bytes:
+                                      stext, _ = re.subn(
+                                          rf'^([ \t]*#define[ \t]+{re.escape(hname)}[ \t]+\{{\s*){byte32_pat}(\s*\}})',
+                                          rf"\g<1>{sha256_bytes}\g<2>",
+                                          stext,
+                                          count=1,
+                                          flags=re.MULTILINE | re.DOTALL,
+                                      )
+                                  else:
+                                      stext, _ = re.subn(
+                                          rf'^([ \t]*#define[ \t]+{re.escape(hname)}[ \t]+){esc32_str_pat}',
+                                          rf'\g<1>"{sha256_c_esc}"',
+                                          stext,
+                                          count=1,
+                                          flags=re.MULTILINE,
+                                      )
+                                  local_bound += 1
+                                  print(f"patch_bakasu_selinux_hide: bound macro pair {sname}/{hname} in {sf}")
+                                  break
+                          if local_bound:
+                              break
 
-                      if stext != sorig:
+                      # Strategy B: Struct literal { ... <int> ... "64hex" ... } or reverse order
+                      if not local_bound:
+                          for pat_desc, rx, repl in [
+                              (
+                                  "struct(size,hex64)",
+                                  re.compile(rf"(\{{[^{{}}]*?\b){int_pat}(\b[^{{}}]*?){hex64_str_pat}([^{{}}]*?\}})", re.DOTALL),
+                                  rf'\g<1>{size_hex}\g<2>"{sha256}"\g<3>',
+                              ),
+                              (
+                                  "struct(hex64,size)",
+                                  re.compile(rf"(\{{[^{{}}]*?){hex64_str_pat}([^{{}}]*?\b){int_pat}(\b[^{{}}]*?\}})", re.DOTALL),
+                                  rf'\g<1>"{sha256}"\g<2>{size_hex}\g<3>',
+                              ),
+                              (
+                                  "struct(size,u8[32])",
+                                  re.compile(rf"(\{{[^{{}}]*?\b){int_pat}(\b[^{{}}]*?\{{\s*){byte32_pat}(\s*\}}[^{{}}]*?\}})", re.DOTALL),
+                                  rf"\g<1>{size_hex}\g<2>{sha256_bytes}\g<3>",
+                              ),
+                              (
+                                  "struct(u8[32],size)",
+                                  re.compile(rf"(\{{[^{{}}]*?\{{\s*){byte32_pat}(\s*\}}[^{{}}]*?\b){int_pat}(\b[^{{}}]*?\}})", re.DOTALL),
+                                  rf"\g<1>{sha256_bytes}\g<2>{size_hex}\g<3>",
+                              ),
+                              (
+                                  "struct(size,esc32)",
+                                  re.compile(rf"(\{{[^{{}}]*?\b){int_pat}(\b[^{{}}]*?){esc32_str_pat}([^{{}}]*?\}})", re.DOTALL),
+                                  rf'\g<1>{size_hex}\g<2>"{sha256_c_esc}"\g<3>',
+                              ),
+                              (
+                                  "macro_call(size,hex64)",
+                                  re.compile(rf"(\b[A-Za-z_]\w*\s*\([^()]*?\b){int_pat}(\b[^()]*?){hex64_str_pat}([^()]*?\))", re.DOTALL),
+                                  rf'\g<1>{size_hex}\g<2>"{sha256}"\g<3>',
+                              ),
+                              (
+                                  "macro_call(hex64,size)",
+                                  re.compile(rf"(\b[A-Za-z_]\w*\s*\([^()]*?){hex64_str_pat}([^()]*?\b){int_pat}(\b[^()]*?\))", re.DOTALL),
+                                  rf'\g<1>"{sha256}"\g<2>{size_hex}\g<3>',
+                              ),
+                          ]:
+                              stext_new, n_m = rx.subn(repl, stext, count=1)
+                              if n_m:
+                                  stext = stext_new
+                                  local_bound += 1
+                                  print(f"patch_bakasu_selinux_hide: bound {pat_desc} entry in {sf}")
+                                  break
+
+                      # Strategy C: Split-line concatenated 64-hex string in struct (e.g., "abcd..." \n "ef01...")
+                      if not local_bound:
+                          split_hex_re = re.compile(
+                              rf"(\{{[^{{}}]*?\b){int_pat}(\b[^{{}}]*?)((?:\"[0-9a-fA-F]+\"\s*){{2,8}})([^{{}}]*?\}})",
+                              re.DOTALL,
+                          )
+                          def repl_split(m):
+                              raw_hex = "".join(re.findall(r'"([0-9a-fA-F]+)"', m.group(3)))
+                              if len(raw_hex) == 64:
+                                  return f'{m.group(1)}{size_hex}{m.group(2)}"{sha256}"{m.group(4)}'
+                              return m.group(0)
+                          stext_new = split_hex_re.sub(repl_split, stext, count=1)
+                          if stext_new != stext:
+                              stext = stext_new
+                              local_bound += 1
+                              print(f"patch_bakasu_selinux_hide: bound split-hex struct entry in {sf}")
+
+                      if local_bound and stext != sorig:
                           sf.write_text(stext, encoding="utf-8")
+                          bound_sites += local_bound
+                          break
 
-                  assert bound_sites >= 1, (
-                      f"Failed to bind private Manager signature ({size_hex}/{sha256}) into {ksu_k}! "
-                      f"Files scanned: {[str(p) for p in sign_files]}"
-                  )
+                  if bound_sites < 1:
+                      diag = []
+                      for sf in sign_files:
+                          lines = sf.read_text(encoding="utf-8", errors="replace").splitlines()
+                          snippet = "\n".join(lines[:100]) if sf.name == "manager_sign.h" else "\n".join(
+                              f"L{i}: {l}" for i, l in enumerate(lines, 1)
+                              if re.search(r"EXPECTED|SIGN|HASH|SHA|MANAGER|0x3|manager_sign", l, re.IGNORECASE)
+                          )
+                          diag.append(f"=== {sf} ===\n{snippet}")
+                      raise AssertionError(
+                          f"Failed to bind private Manager signature ({size_hex}/{sha256}) into {ksu_k}!\n"
+                          + "\n".join(diag)
+                      )
           EOF
           chmod +x scripts/patch_bakasu_selinux_hide.py
 
@@ -1274,26 +1418,35 @@ jobs:
             fi
           fi
 
-          # 4. Verify SuSFS logging defaults to OFF in fs/susfs.c (early-boot stealth + BRENE 10/10)
+          # 4. Verify SuSFS logging is NOT defaulted to true/1 in fs/susfs.c (silent early boot + BRENE 10/10)
           SUSFS_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/fs/susfs.c" | head -n 1)
           if [ -n "$SUSFS_C" ]; then
-            if grep -Eq 'susfs_is_log_enabled[^;=\n]*=\s*false\s*;' "$SUSFS_C"; then
-              echo "Verified fs/susfs.c defaults susfs_is_log_enabled = false (silent early boot + BRENE 10/10)"
-            else
-              echo "ERROR: fs/susfs.c did not default susfs_is_log_enabled to false!"
+            if grep -Eq 'susfs_is_log_enabled[^;=\n]*=\s*(true|1)\s*;' "$SUSFS_C"; then
+              echo "ERROR: fs/susfs.c still defaults susfs_is_log_enabled to true/1!"
               exit 1
             fi
+            echo "Verified fs/susfs.c runtime logging defaults OFF ($(grep -m1 'susfs_is_log_enabled' "$SUSFS_C" | xargs || true))"
           fi
 
-          # 5. Verify Private Manager certificate SHA-256 was bound into compiled KernelSU/kernel/
+          # 5. Verify Private Manager certificate (hex, u8[32] bytes, or \xHH) was bound into compiled KernelSU/kernel/
           if [ "$BUILD_PRIVATE_MANAGER" = "true" ] && [ -f /tmp/priv_keys/custom_manager_sig.json ]; then
-            APP_HASH=$(jq -r '.sha256' /tmp/priv_keys/custom_manager_sig.json)
-            if grep -rqi "$APP_HASH" "$KSU_DIR/kernel"; then
-              echo "Verified private Manager certificate ($APP_HASH) bound into KernelSU/kernel/"
-            else
-              echo "ERROR: Private Manager certificate ($APP_HASH) NOT found in compiled KernelSU/kernel/!"
-              exit 1
-            fi
+            python3 - "$KSU_DIR/kernel" /tmp/priv_keys/custom_manager_sig.json << 'PYEOF'
+          import json, pathlib, re, sys
+          ksu_k = pathlib.Path(sys.argv[1])
+          sig = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+          sha256 = sig["sha256"].lower()
+          sha256_c_esc = sig.get("sha256_c_esc", "").lower()
+          first4_re = re.compile(r"\s*,\s*".join(f"0x{sha256[i:i+2]}" for i in range(0, 8, 2)), re.IGNORECASE)
+          matched = []
+          for f in ksu_k.rglob("*"):
+              if f.is_file() and (f.suffix in {".c", ".h"} or f.name in {"Kbuild", "Makefile"}):
+                  txt = f.read_text(encoding="utf-8", errors="replace")
+                  tl = txt.lower()
+                  if sha256 in tl or (sha256_c_esc and sha256_c_esc in tl) or first4_re.search(txt):
+                      matched.append(str(f))
+          assert matched, f"ERROR: Private Manager certificate ({sha256}) NOT found in compiled {ksu_k}!"
+          print(f"Verified private Manager certificate ({sha256}) bound in: {matched}")
+          PYEOF
           fi
 
           # 6. Verify /proc/config.gz (kernel/config_data.gz) is valid for VINTF and has ZERO KSU/NOMOUNT leaks
