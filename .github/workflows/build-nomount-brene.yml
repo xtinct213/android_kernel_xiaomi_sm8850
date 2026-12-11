@@ -24,8 +24,8 @@ env:
   KBUILD_BUILD_USER: "build-user"
   KBUILD_BUILD_HOST: "build-host"
   BUILD_PRIVATE_MANAGER: ${{ inputs.build_private_manager == false && 'false' || 'true' }}
-  MGR_PKG: ${{ inputs.manager_package_name || 'io.xtinct.syshelper' }}
-  MGR_NAME: ${{ inputs.manager_app_name || 'SysHelper' }}
+  APP_PKG: ${{ inputs.manager_package_name || 'io.xtinct.syshelper' }}
+  APP_LABEL: ${{ inputs.manager_app_name || 'SysHelper' }}
 
 jobs:
   build-kernel:
@@ -47,7 +47,7 @@ jobs:
 
       - name: Set up JDK 21 (for Private BakaSU Manager build)
         if: env.BUILD_PRIVATE_MANAGER == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -61,50 +61,50 @@ jobs:
           KEY_PASS: ${{ secrets.MANAGER_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/artifact_out" /tmp/mgr_keys /tmp/ksud_dl
+          mkdir -p "$GITHUB_WORKSPACE/artifact_out" /tmp/priv_keys /tmp/ksud_dl
 
           # 1. Prepare private signing keystore (persistent GitHub Secret or runner-only ephemeral fallback)
           if [ -n "${KEYSTORE_B64:-}" ]; then
-            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > /tmp/mgr_keys/mgr.jks
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > /tmp/priv_keys/signing.jks
             STORE_PASS="${KEYSTORE_PASS:?MANAGER_KEYSTORE_PASSWORD secret is required}"
-            ALIAS="${KEY_ALIAS_SECRET:-mgr}"
+            ALIAS="${KEY_ALIAS_SECRET:-release}"
             K_PASS="${KEY_PASS:-$STORE_PASS}"
-            echo "Using persistent private keystore from GitHub Secrets (alias: $ALIAS)"
+            echo "Using persistent private keystore from GitHub Secrets"
           else
-            echo "::warning::MANAGER_KEYSTORE_B64 secret not configured — generating an ephemeral runner-only keystore. Configure GitHub Secrets for seamless future APK updates."
+            echo "::warning::MANAGER_KEYSTORE_B64 secret not configured — generating an ephemeral runner-only keystore."
             STORE_PASS=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
             K_PASS="$STORE_PASS"
-            ALIAS="mgr"
-            keytool -genkeypair -noprompt -keystore /tmp/mgr_keys/mgr.jks \
+            ALIAS="release"
+            keytool -genkeypair -noprompt -keystore /tmp/priv_keys/signing.jks \
               -storepass "$STORE_PASS" -keypass "$K_PASS" -alias "$ALIAS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Android, OU=System, O=Android, L=Mountain View, ST=CA, C=US"
           fi
 
-          # 2. Extract exact DER X.509 certificate length (hex) & SHA-256 for BakaSU kernel apk_sign.c
-          keytool -exportcert -keystore /tmp/mgr_keys/mgr.jks \
-            -alias "$ALIAS" -storepass "$STORE_PASS" -file /tmp/mgr_keys/mgr.der
+          # 2. Extract exact DER X.509 certificate length (hex) & SHA-256 for BakaSU kernel manager_sign.h / apk_sign.c
+          keytool -exportcert -keystore /tmp/priv_keys/signing.jks \
+            -alias "$ALIAS" -storepass "$STORE_PASS" -file /tmp/priv_keys/signing.der
           python3 - << 'PYEOF'
           import hashlib, json, os, pathlib
-          der = pathlib.Path("/tmp/mgr_keys/mgr.der").read_bytes()
+          der = pathlib.Path("/tmp/priv_keys/signing.der").read_bytes()
           info = {
               "size_dec": len(der),
               "size_hex": hex(len(der)),
               "sha256": hashlib.sha256(der).hexdigest(),
-              "package_name": os.environ["MGR_PKG"],
-              "app_name": os.environ["MGR_NAME"],
+              "package_name": os.environ["APP_PKG"],
+              "app_name": os.environ["APP_LABEL"],
           }
-          pathlib.Path("/tmp/mgr_keys/custom_manager_sig.json").write_text(
+          pathlib.Path("/tmp/priv_keys/custom_manager_sig.json").write_text(
               json.dumps(info, indent=2) + "\n", encoding="utf-8"
           )
           print(f"Private Manager identity: pkg={info['package_name']} size={info['size_hex']} ({info['size_dec']}B) sha256={info['sha256']}")
           PYEOF
 
           # 3. Clone BakaSU (full commit graph via treeless clone so git rev-list versionCode is accurate)
-          git clone --filter=blob:none -b main https://github.com/Baka-SU/BakaSU.git bakasu_mgr
-          COUNT=$(git -C bakasu_mgr rev-list --count HEAD)
-          MGR_VER=$((30000 + COUNT))
-          echo "Building Private BakaSU Manager v${MGR_VER} ($(git -C bakasu_mgr log -1 --oneline))"
+          git clone --filter=blob:none -b main https://github.com/Baka-SU/BakaSU.git bakasu_app
+          COUNT=$(git -C bakasu_app rev-list --count HEAD)
+          APP_VER=$((30000 + COUNT))
+          echo "Building Private BakaSU Manager v${APP_VER} ($(git -C bakasu_app log -1 --oneline))"
 
           # 4. Download matching arm64-v8a ksud binary into manager/app/src/main/jniLibs/arm64-v8a/libksud.so
           curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/ksud-aarch64-linux-android.zip" \
@@ -115,27 +115,82 @@ jobs:
             KSUD_BIN=$(find /tmp/ksud_dl -type f ! -name "*.zip" -exec sh -c 'file "$1" | grep -q ELF && echo "$1"' _ {} \; | head -n 1)
           fi
           [ -n "$KSUD_BIN" ] || { echo "ERROR: Could not locate ksud ELF binary in ksud-aarch64-linux-android.zip"; exit 1; }
-          mkdir -p bakasu_mgr/manager/app/src/main/jniLibs/arm64-v8a
-          cp -v "$KSUD_BIN" bakasu_mgr/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
-          chmod +x bakasu_mgr/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          mkdir -p bakasu_app/manager/app/src/main/jniLibs/arm64-v8a
+          cp -v "$KSUD_BIN" bakasu_app/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          chmod +x bakasu_app/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
 
-          # 5. Apply custom package name & app display label cleanly (respecting native KSU_PACKAGE_NAME / KSU_NAME if present)
+          # 5. Apply custom package name & app display label across manager/**/*.gradle.kts
           python3 - << 'PYEOF'
           import os, pathlib, re
-          pkg = os.environ["MGR_PKG"]
-          app_name = os.environ["MGR_NAME"]
-          mgr_root = pathlib.Path("bakasu_mgr/manager")
-          gradle_app = mgr_root / "app" / "build.gradle.kts"
-          g_src = gradle_app.read_text(encoding="utf-8", errors="replace")
-          if "KSU_PACKAGE_NAME" not in g_src:
-              g_src, n = re.subn(r'(applicationId\s*=\s*")[^"]+(")', rf'\g<1>{pkg}\g<2>', g_src, count=1)
-              assert n == 1, "Could not patch applicationId in manager/app/build.gradle.kts"
-              gradle_app.write_text(g_src, encoding="utf-8")
-              print(f"Patched applicationId directly in build.gradle.kts -> {pkg}")
+          pkg = os.environ["APP_PKG"]
+          app_name = os.environ["APP_LABEL"]
+          app_root = pathlib.Path("bakasu_app/manager")
+          gradle_files = sorted(app_root.rglob("*.gradle.kts"))
+          assert gradle_files, f"No *.gradle.kts files found under {app_root}"
+
+          for gf in gradle_files:
+              txt = gf.read_text(encoding="utf-8", errors="replace")
+              hits = [
+                  f"  L{i}: {line.strip()}"
+                  for i, line in enumerate(txt.splitlines(), 1)
+                  if re.search(r"KSU_PACKAGE_NAME|KSU_NAME|applicationId|PackageName|ManagerName|ndkVersion|compileSdk", line)
+              ]
+              if hits:
+                  print(f"Gradle config in {gf.relative_to(app_root)}:")
+                  for h in hits[:15]:
+                      print(h)
+
+          all_gradle_text = "\n".join(gf.read_text(encoding="utf-8", errors="replace") for gf in gradle_files)
+
+          if "KSU_PACKAGE_NAME" in all_gradle_text:
+              print(f"Gradle natively reads KSU_PACKAGE_NAME -> passing {pkg} via env & -P")
           else:
-              print(f"build.gradle.kts natively reads KSU_PACKAGE_NAME -> {pkg}")
-          if "KSU_NAME" not in g_src:
-              for sxml in (mgr_root / "app" / "src" / "main" / "res").glob("values*/strings.xml"):
+              patched_pkg = False
+              for gf in gradle_files:
+                  g_src = gf.read_text(encoding="utf-8", errors="replace")
+                  new_src = g_src
+                  new_src, n1 = re.subn(
+                      r'((?:defaultManagerPackageName|managerPackageName)\b[^"\n]*")[^"]+(")',
+                      rf'\g<1>{pkg}\g<2>',
+                      new_src,
+                  )
+                  new_src, n2 = re.subn(
+                      r'(applicationId\s*=\s*")[^"]+(")',
+                      rf'\g<1>{pkg}\g<2>',
+                      new_src,
+                  )
+                  if n1 + n2 > 0:
+                      gf.write_text(new_src, encoding="utf-8")
+                      print(f"Patched package name in {gf.relative_to(app_root)} -> {pkg} ({n1 + n2} site(s))")
+                      patched_pkg = True
+              if not patched_pkg:
+                  app_gradle = app_root / "app" / "build.gradle.kts"
+                  g_src = app_gradle.read_text(encoding="utf-8", errors="replace")
+                  new_src, n3 = re.subn(
+                      r'^([ \t]*applicationId\s*=\s*).*$',
+                      rf'\g<1>"{pkg}"',
+                      g_src,
+                      count=1,
+                      flags=re.MULTILINE,
+                  )
+                  assert n3 == 1, f"Could not locate applicationId anywhere under {app_root}"
+                  app_gradle.write_text(new_src, encoding="utf-8")
+                  print(f"Forced applicationId in app/build.gradle.kts -> {pkg}")
+
+          if "KSU_NAME" in all_gradle_text:
+              print(f"Gradle natively reads KSU_NAME -> passing {app_name} via env & -P")
+          else:
+              for gf in gradle_files:
+                  g_src = gf.read_text(encoding="utf-8", errors="replace")
+                  new_src, n_nm = re.subn(
+                      r'((?:defaultManagerName|managerName)\b[^"\n]*")[^"]+(")',
+                      rf'\g<1>{app_name}\g<2>',
+                      g_src,
+                  )
+                  if n_nm:
+                      gf.write_text(new_src, encoding="utf-8")
+                      print(f"Patched manager name in {gf.relative_to(app_root)} -> {app_name}")
+              for sxml in (app_root / "app" / "src" / "main" / "res").glob("values*/strings.xml"):
                   stext = sxml.read_text(encoding="utf-8", errors="replace")
                   new_stext, n = re.subn(
                       r'(<string\s+name="app_name"[^>]*>)[^<]*(</string>)',
@@ -147,30 +202,35 @@ jobs:
               print(f"Patched app_name in strings.xml -> {app_name}")
           PYEOF
 
-          # 6. Compile release APK via Gradle
+          # 6. Accept Android SDK licenses and compile release APK via Gradle
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          SDKMGR=$(find "$ANDROID_HOME" -maxdepth 4 -type f -name "sdkmanager" 2>/dev/null | head -n 1 || true)
+          if [ -n "$SDKMGR" ] && [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           fi
-          cd bakasu_mgr/manager
+          cd bakasu_app/manager
           chmod +x ./gradlew
-          KSU_PACKAGE_NAME="$MGR_PKG" KSU_NAME="$MGR_NAME" \
+          KSU_PACKAGE_NAME="$APP_PKG" KSU_NAME="$APP_LABEL" \
             ./gradlew :app:assembleRelease --no-daemon \
-            -PKSU_PACKAGE_NAME="$MGR_PKG" \
-            -PKSU_NAME="$MGR_NAME"
+            -PKSU_PACKAGE_NAME="$APP_PKG" \
+            -PKSU_NAME="$APP_LABEL"
           cd "$GITHUB_WORKSPACE"
 
           # 7. Select arm64-v8a (or universal) release APK, zipalign, and sign with APK Signature Scheme v2/v3
-          RAW_APK=$(find bakasu_mgr/manager/app/build/outputs/apk -type f -name "*release*.apk" \( -iname "*arm64*" -o -iname "*aarch64*" \) | head -n 1)
-          [ -z "$RAW_APK" ] && RAW_APK=$(find bakasu_mgr/manager/app/build/outputs/apk -type f -name "*release*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" ! -iname "*riscv*" | head -n 1)
-          [ -n "$RAW_APK" ] || { echo "ERROR: No release APK produced by Gradle!"; find bakasu_mgr/manager/app/build/outputs/apk -type f; exit 1; }
+          echo "=== Gradle APK outputs ==="
+          find bakasu_app/manager/app/build/outputs/apk -type f -name "*.apk" || true
+          RAW_APK=$(find bakasu_app/manager/app/build/outputs/apk -type f -path "*/release/*" -name "*.apk" \( -iname "*arm64*" -o -iname "*aarch64*" \) ! -iname "*wear*" | head -n 1)
+          [ -z "$RAW_APK" ] && RAW_APK=$(find bakasu_app/manager/app/build/outputs/apk -type f -path "*/release/*" -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" ! -iname "*riscv*" ! -iname "*wear*" | head -n 1)
+          [ -z "$RAW_APK" ] && RAW_APK=$(find bakasu_app/manager/app/build/outputs/apk -type f -name "*.apk" ! -iname "*debug*" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" ! -iname "*riscv*" ! -iname "*wear*" | head -n 1)
+          [ -n "$RAW_APK" ] || { echo "ERROR: No release APK produced by Gradle!"; exit 1; }
+          echo "Selected release APK: $RAW_APK"
 
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/mgr_keys/aligned.apk
-          OUT_APK="$GITHUB_WORKSPACE/artifact_out/BakaSU-Private-${MGR_VER}-arm64-v8a.apk"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/priv_keys/aligned.apk
+          OUT_APK="$GITHUB_WORKSPACE/artifact_out/BakaSU-Private-${APP_VER}-arm64-v8a.apk"
           "$BUILD_TOOLS/apksigner" sign \
-            --ks /tmp/mgr_keys/mgr.jks \
+            --ks /tmp/priv_keys/signing.jks \
             --ks-pass "pass:$STORE_PASS" \
             --ks-key-alias "$ALIAS" \
             --key-pass "pass:$K_PASS" \
@@ -178,20 +238,25 @@ jobs:
             --v2-signing-enabled true \
             --v3-signing-enabled true \
             --out "$OUT_APK" \
-            /tmp/mgr_keys/aligned.apk
+            /tmp/priv_keys/aligned.apk
 
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
+          if ! unzip -l "$OUT_APK" | grep -q "lib/arm64-v8a/libksud.so"; then
+            echo "ERROR: lib/arm64-v8a/libksud.so missing from signed APK!"
+            exit 1
+          fi
+          echo "Verified lib/arm64-v8a/libksud.so is packaged inside $OUT_APK"
           if [ -x "$BUILD_TOOLS/aapt2" ]; then
             BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$OUT_APK" | head -n 5)
             echo "$BADGING"
-            if ! echo "$BADGING" | grep -q "name='${MGR_PKG}'"; then
-              echo "ERROR: Built APK package name did not match expected '${MGR_PKG}'!"
+            if ! echo "$BADGING" | grep -q "name='${APP_PKG}'"; then
+              echo "ERROR: Built APK package name did not match expected '${APP_PKG}'!"
               exit 1
             fi
           fi
 
           # 8. Immediately scrub private keystore & manager source from disk (keep only public cert JSON)
-          rm -rf /tmp/mgr_keys/mgr.jks /tmp/mgr_keys/mgr.der /tmp/mgr_keys/aligned.apk /tmp/ksud_dl bakasu_mgr
+          rm -rf /tmp/priv_keys/signing.jks /tmp/priv_keys/signing.der /tmp/priv_keys/aligned.apk /tmp/ksud_dl bakasu_app
 
       - name: Checkout xtinct213/android_kernel_xiaomi_sm8850 (bakasu)
         uses: actions/checkout@v4
@@ -878,8 +943,8 @@ jobs:
           EOF
 
           # 5a. Copy public cert metadata for private Manager binding if built
-          if [ -f /tmp/mgr_keys/custom_manager_sig.json ]; then
-            cp -v /tmp/mgr_keys/custom_manager_sig.json scripts/custom_manager_sig.json
+          if [ -f /tmp/priv_keys/custom_manager_sig.json ]; then
+            cp -v /tmp/priv_keys/custom_manager_sig.json scripts/custom_manager_sig.json
           fi
 
           # 5b. Patch BakaSU (selinux_hide_auto.c + private Manager signature) & silent-by-default SuSFS logging
@@ -962,7 +1027,6 @@ jobs:
               sha256 = sig["sha256"].lower()
               pkg_name = sig["package_name"]
 
-              # Idempotency check across KernelSU/kernel/
               ksu_k = ksu_dir / "kernel"
               already_bound = any(
                   sha256 in f.read_text(encoding="utf-8", errors="replace").lower()
@@ -972,7 +1036,6 @@ jobs:
               if not already_bound:
                   bound_sites = 0
 
-                  # 3a. Patch KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH / KSU_PACKAGE_NAME in Kbuild/Makefile if defined
                   for mk_name in ("Kbuild", "Makefile"):
                       mk = ksu_k / mk_name
                       if not mk.exists():
@@ -1003,7 +1066,6 @@ jobs:
                       if msrc != morig:
                           mk.write_text(msrc, encoding="utf-8")
 
-                  # 3b. Patch BakaSU's manager_sign.h / apk_sign.c (replace public BakaSU 0x377 / d3469712... entry in-place)
                   sign_files = sorted(
                       p for p in ksu_k.rglob("*.[ch]")
                       if p.name in {"manager_sign.h", "apk_sign.c", "apk_sign.h"}
@@ -1011,7 +1073,6 @@ jobs:
                   for sf in sign_files:
                       stext = sf.read_text(encoding="utf-8", errors="replace")
                       sorig = stext
-                      # Macro style (#define EXPECTED_SIZE / EXPECTED_HASH)
                       stext, n_ms = re.subn(
                           r"^([ \t]*#define\s+EXPECTED_SIZE\s+)(?:0x[0-9a-fA-F]+|\d+)",
                           rf"\g<1>{size_hex}",
@@ -1028,7 +1089,6 @@ jobs:
                           bound_sites += 1
                           print(f"patch_bakasu_selinux_hide: bound EXPECTED_SIZE/HASH macros in {sf}")
 
-                      # Struct array style: replace BakaSU's primary entry (d3469712... or 0x377/887) in-place
                       entry_bakasu = re.compile(
                           r"(\{[^{}]*?\b)(?:0x377|887)(\b[^{}]*?\")[0-9a-fA-F]{64}(\"[^{}]*?\})",
                           flags=re.DOTALL | re.IGNORECASE,
@@ -1226,12 +1286,12 @@ jobs:
           fi
 
           # 5. Verify Private Manager certificate SHA-256 was bound into compiled KernelSU/kernel/
-          if [ "$BUILD_PRIVATE_MANAGER" = "true" ] && [ -f /tmp/mgr_keys/custom_manager_sig.json ]; then
-            MGR_HASH=$(jq -r '.sha256' /tmp/mgr_keys/custom_manager_sig.json)
-            if grep -rqi "$MGR_HASH" "$KSU_DIR/kernel"; then
-              echo "Verified private Manager certificate ($MGR_HASH) bound into KernelSU/kernel/"
+          if [ "$BUILD_PRIVATE_MANAGER" = "true" ] && [ -f /tmp/priv_keys/custom_manager_sig.json ]; then
+            APP_HASH=$(jq -r '.sha256' /tmp/priv_keys/custom_manager_sig.json)
+            if grep -rqi "$APP_HASH" "$KSU_DIR/kernel"; then
+              echo "Verified private Manager certificate ($APP_HASH) bound into KernelSU/kernel/"
             else
-              echo "ERROR: Private Manager certificate ($MGR_HASH) NOT found in compiled KernelSU/kernel/!"
+              echo "ERROR: Private Manager certificate ($APP_HASH) NOT found in compiled KernelSU/kernel/!"
               exit 1
             fi
           fi
@@ -1343,10 +1403,10 @@ jobs:
           fi
 
           # 10. Copy compiled AnyKernel3 ZIP
-          MGR_TAG="PublicMgr"
-          [ "$BUILD_PRIVATE_MANAGER" = "true" ] && MGR_TAG="PrivateMgr"
+          APP_TAG="PublicMgr"
+          [ "$BUILD_PRIVATE_MANAGER" = "true" ] && APP_TAG="PrivateMgr"
           find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${MGR_TAG}-NoMount.zip" \;
+            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${APP_TAG}-NoMount.zip" \;
 
           # 11. Fetch public arm64-v8a BakaSU Manager APK ONLY if build_private_manager=false
           if [ "$BUILD_PRIVATE_MANAGER" != "true" ]; then
