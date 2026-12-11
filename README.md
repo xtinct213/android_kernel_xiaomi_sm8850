@@ -23,7 +23,7 @@ Custom Linux **6.12.69** (Android 16 GKI) kernel fork for the **Xiaomi 17 Pro Ma
 ## Automated Build Workflow
 
 Compilation and packaging are automated via GitHub Actions in **`.github/workflows/build-nomount-brene.yml`**, which handles:
-1. Applying dynamic source patches (`kernel/sys.c`, `security/selinux/ss/services.c`, SuSFS v2.4.0, NoMount, and BBG).
+1. Applying dynamic source patches (`kernel/sys.c`, `security/selinux/ss/services.c`, SuSFS v2.4.0, NoMount, ~~and BBG~~).
 2. Compiling the kernel with clean `XtinctionKernel@bakasu` localversion branding.
 3. Packaging flashable AnyKernel3 artifacts alongside the matching BakaSU Manager.
 
