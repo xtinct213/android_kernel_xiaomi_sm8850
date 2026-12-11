@@ -1,19 +1,12 @@
-name: Build SM8850 (Latest BakaSU + Latest SuSFS + NoBBG + BRENE + NoMount + Manager APK)
+name: Build SM8850 (Latest BakaSU + Latest SuSFS + BRENE + NoMount + Manager APK)
 
 on:
   workflow_dispatch:
-    inputs:
-      enable_bbg:
-        description: "Enable Baseband-Guard (Keep OFF/false for gbl_root_canoe WebUI X)"
-        required: false
-        default: false
-        type: boolean
 
 env:
   FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
-  KBUILD_BUILD_USER: "XtinctionKernel"
+  KBUILD_BUILD_USER: "build-user"
   KBUILD_BUILD_HOST: "build-host"
-  ENABLE_BBG: ${{ inputs.enable_bbg && 'true' || 'false' }}
 
 jobs:
   build-kernel:
@@ -41,7 +34,7 @@ jobs:
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Upgrade SuSFS + Hardening + Native BakaSU selinux_hide + NoMount (Canoe WebUI Ready)
+      - name: Clone CI Center & Upgrade SuSFS + Hardening + Native BakaSU selinux_hide + NoMount
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
@@ -54,21 +47,17 @@ jobs:
           BAKASU_LATEST_SHA=$(git -C bakasu_latest rev-parse HEAD)
 
           # 2 & 3. Upgrade pinned SuSFS ref in ci_center,
-          #        override mi17_sm8850 repo to dedicated fork & disable BBG by default in projects.json (for Canoe WebUI X),
+          #        override mi17_sm8850 repo to dedicated fork & ensure BBG is absent in projects.json,
           #        apply XtinctionKernel branding (without touching -dirty in ci_center),
           #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
-          #        strip SuSFS 2.4 experimental selinux_hide hunks from hooks.c & selinuxfs.c so BakaSU uses
-          #        its own backup_sepolicy selinux_hide_auto.c (fixing Android 17 app_zygote -EINVAL crashes),
-          #        keep SuSFS avc.c, status.c, and services.c latest_granting spoofing intact,
-          #        extend kernel/kallsyms.c hiding to nomount (and bbg_ when enabled),
-          #        fix upstream SuSFS undeclared 'p' in scripts/kallsyms.c if present,
+          #        strip only selinux_hide hunks from hooks.c & selinuxfs.c so BakaSU uses native selinux_hide_auto.c,
+          #        harden both compile-time scripts/kallsyms.c (substring strstr + nomount) and runtime kernel/kallsyms.c,
           #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
           #        and export all selinux_hide_auto.c target symbols cleanly without LTO suffixing
-          FORK_REPO="$FORK_REPO" ENABLE_BBG="$ENABLE_BBG" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
+          FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
           import json, os, pathlib, re, subprocess
 
           fork_repo = os.environ["FORK_REPO"]
-          enable_bbg = os.environ.get("ENABLE_BBG", "false").lower() == "true"
           latest_susfs_sha = os.environ["SUSFS_LATEST_SHA"]
           latest_bakasu_sha = os.environ["BAKASU_LATEST_SHA"]
           ci_root = pathlib.Path("ci_center")
@@ -176,7 +165,7 @@ jobs:
                   if updated != orig:
                       p.write_text(updated, encoding="utf-8")
 
-          # Override mi17_sm8850 repo to dedicated fork, ensure latest BakaSU ref, and configure BBG per ENABLE_BBG
+          # Override mi17_sm8850 repo to dedicated fork, ensure latest BakaSU ref, and guarantee BBG is absent
           if projects_path.exists():
               pdata = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
               projects_root = pdata.get("projects") if isinstance(pdata.get("projects"), dict) else pdata
@@ -187,28 +176,10 @@ jobs:
                       mi17_cfg["repo"] = fork_repo
                       changed = True
                       print(f"Overrode mi17_sm8850 repo in projects.json -> {fork_repo}")
-                  if enable_bbg:
-                      if (
-                          not mi17_cfg.get("bbg")
-                          or (isinstance(mi17_cfg.get("bbg"), dict) and not mi17_cfg["bbg"].get("setup_url"))
-                      ):
-                          bbg_template = None
-                          for _, pcfg in projects_root.items():
-                              if isinstance(pcfg, dict) and isinstance(pcfg.get("bbg"), dict) and pcfg["bbg"].get("setup_url"):
-                                  bbg_template = dict(pcfg["bbg"])
-                                  break
-                          if not bbg_template:
-                              bbg_template = {"setup_url": "https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh"}
-                          mi17_cfg["bbg"] = bbg_template
-                          changed = True
-                          print(f"Enabled Baseband-Guard for mi17_sm8850 in projects.json: {bbg_template}")
-                  else:
-                      if "bbg" in mi17_cfg:
-                          mi17_cfg.pop("bbg", None)
-                          changed = True
-                          print("Removed Baseband-Guard from mi17_sm8850 in projects.json (Canoe WebUI X compatible)")
-                      else:
-                          print("Confirmed Baseband-Guard absent for mi17_sm8850 in projects.json (Canoe WebUI X compatible)")
+                  if "bbg" in mi17_cfg:
+                      mi17_cfg.pop("bbg", None)
+                      changed = True
+                      print("Removed Baseband-Guard from mi17_sm8850 in projects.json")
                   if changed:
                       projects_path.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8")
 
@@ -252,27 +223,126 @@ jobs:
                       })
               return header, hunks
 
-          def fix_scripts_kallsyms_p(block):
-              m_for = re.search(r"^\+[ \t]*for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;", block, flags=re.MULTILINE)
-              if not m_for:
-                  return block
-              preceding = block[max(0, m_for.start() - 1200):m_for.start()]
-              if re.search(r"\*\s*p\s*;", preceding):
-                  return block
-              p_decl = (
-                  "const char * const *p"
-                  if re.search(r"const\s+char\s*\*\s*(?:const\s+)?ksu_susfs_prefixes", block)
-                  else "char * const *p"
+          def harden_scripts_kallsyms_file(file_path):
+              src = file_path.read_text(encoding="utf-8", errors="replace")
+              orig = src
+
+              # 1. Fix upstream SuSFS undeclared 'p' (WildKernels/GKI_KernelSU_SUSFS#366)
+              m_for = re.search(r"^([ \t]*)for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;", src, flags=re.MULTILINE)
+              if m_for:
+                  preceding = src[max(0, m_for.start() - 1200):m_for.start()]
+                  if not re.search(r"\*\s*p\s*;", preceding):
+                      p_decl = (
+                          "const char * const *p"
+                          if re.search(r"const\s+char\s*\*\s*(?:const\s+)?ksu_susfs_prefixes", src)
+                          else "char * const *p"
+                      )
+                      src, n_fix = re.subn(
+                          r"^([ \t]*)for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;",
+                          rf"\1for ({p_decl} = ksu_susfs_prefixes;",
+                          src,
+                          flags=re.MULTILINE,
+                      )
+                      if n_fix:
+                          print(f"Fixed upstream SuSFS undeclared 'p' in scripts/kallsyms.c ({n_fix} site(s))")
+
+              # 2. Switch prefix-only strncmp() to substring strstr() (fixes simonpunk/susfs4ksu#57 __func__.susfs_* leak)
+              src, n_sub1 = re.subn(
+                  r"!\s*strncmp\s*\(\s*(\w+)\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)",
+                  r"strstr(\1, *p)",
+                  src,
               )
-              fixed, n_fix = re.subn(
-                  r"(^\+[ \t]*)for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;",
-                  rf"\1for ({p_decl} = ksu_susfs_prefixes;",
-                  block,
-                  flags=re.MULTILINE,
+              src, n_sub2 = re.subn(
+                  r"strncmp\s*\(\s*(\w+)\s*,\s*\*p\s*,\s*strlen\s*\(\s*\*p\s*\)\s*\)\s*==\s*0",
+                  r"strstr(\1, *p)",
+                  src,
               )
-              if n_fix:
-                  print(f"Fixed upstream SuSFS undeclared 'p' in scripts/kallsyms.c ({n_fix} site(s))")
-              return fixed
+              if n_sub1 + n_sub2:
+                  print(f"Upgraded scripts/kallsyms.c symbol filter to substring strstr() ({n_sub1 + n_sub2} site(s))")
+
+              # 3. Strip nomount at compile time too
+              if '"nomount"' not in src and "ksu_susfs_prefixes" in src:
+                  m_arr = re.search(r"(ksu_susfs_prefixes\s*\[\s*\]\s*=\s*\{)([^}]*)(\};)", src, flags=re.DOTALL)
+                  if m_arr:
+                      body = m_arr.group(2)
+                      if re.search(r"\bNULL\b", body):
+                          new_body = re.sub(r"(\bNULL\b)", '"nomount", \\1', body, count=1)
+                      else:
+                          trimmed = body.rstrip()
+                          sep = "" if trimmed.endswith(",") else ","
+                          new_body = f'{trimmed}{sep} "nomount" '
+                      src = src[:m_arr.start(2)] + new_body + src[m_arr.end(2):]
+                      print('Added "nomount" to compile-time scripts/kallsyms.c ksu_susfs_prefixes')
+
+              if src != orig:
+                  file_path.write_text(src, encoding="utf-8")
+
+          def apply_filtered_selinux_block(fname, base_block, new_block, repo_dir):
+              def build_filtered(block):
+                  if not block:
+                      return "", 0, 0
+                  hdr, hunks = split_hunks(block)
+                  kept, dropped = [], []
+                  for h in hunks:
+                      if re.search(r"selinux_hide", h["raw"], flags=re.IGNORECASE):
+                          dropped.append(h)
+                      else:
+                          kept.append(h)
+                  if kept and all(
+                      all(
+                          not l.startswith("+") or l.startswith("+++") or re.match(r"^\+\s*(?:#|$|/\*|\*)", l)
+                          for l in h["body"].splitlines()
+                      )
+                      for h in kept
+                  ):
+                      dropped.extend(kept)
+                      kept = []
+                  if not kept:
+                      return "", 0, len(dropped)
+                  out = [hdr]
+                  cum_delta = 0
+                  for h in kept:
+                      new_s = h["old_s"] + cum_delta
+                      old_part = f"-{h['old_s']},{h['old_l']}" if h["old_l_str"] is not None else f"-{h['old_s']}"
+                      new_part = f"+{new_s},{h['new_l']}" if h["new_l_str"] is not None else f"+{new_s}"
+                      out.append(f"@@ {old_part} {new_part} @@{h['tail']}\n{h['body']}")
+                      cum_delta += (h["new_l"] - h["old_l"])
+                  return "".join(out), len(kept), len(dropped)
+
+              candidates = []
+              if new_block and new_block != base_block:
+                  candidates.append((f"SuSFS {latest_susfs_sha[:7]}", new_block))
+              if base_block:
+                  candidates.append(("baseline mi17_sm8850.patch", base_block))
+
+              for label, blk in candidates:
+                  filtered_diff, n_kept, n_dropped = build_filtered(blk)
+                  if n_kept == 0:
+                      print(f"Stripped all {n_dropped} selinux_hide hunk(s) from {fname} ({label}; switching to native BakaSU selinux_hide_auto.c)")
+                      return
+                  res = subprocess.run(
+                      ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward"],
+                      input=filtered_diff.encode(), capture_output=True
+                  )
+                  if res.returncode == 0:
+                      subprocess.run(
+                          ["patch", "-d", repo_dir, "-p1", "--forward", "--no-backup-if-mismatch"],
+                          input=filtered_diff.encode(), check=True
+                      )
+                      fpath = pathlib.Path(repo_dir) / fname
+                      fsrc = fpath.read_text(encoding="utf-8", errors="replace")
+                      if "susfs" in filtered_diff.lower():
+                          m_inc = re.search(r"^#include\s+", fsrc, flags=re.MULTILINE)
+                          if m_inc:
+                              needed_incs = re.findall(r"^\+\s*(#include\s+<linux/susfs[^>]*>)", blk, flags=re.MULTILINE)
+                              add_incs = "".join(f"{inc}\n" for inc in dict.fromkeys(needed_incs) if inc not in fsrc)
+                              if add_incs:
+                                  fpath.write_text(fsrc[:m_inc.start()] + add_incs + fsrc[m_inc.start():], encoding="utf-8")
+                      print(f"Filtered {fname} ({label}): stripped {n_dropped} selinux_hide hunk(s), retained {n_kept} non-selinux_hide hunk(s)")
+                      return
+                  else:
+                      print(f"Warning: filtered {fname} ({label}) --dry-run failed: {res.stderr.decode(errors='replace').strip()}")
+              print(f"Fell back to stock {fname} (all SuSFS hunks skipped; native BakaSU selinux_hide_auto.c active)")
 
           def merge_sys_c_priority_hunks(base_block, new_block, repo_dir):
               if not new_block:
@@ -302,7 +372,7 @@ jobs:
                       added.append(nh)
                       print(f"Merged SuSFS PRIORITY_UID_FILTER/getpriority hunk into kernel/sys.c at line {nh['old_s']}")
                   else:
-                      print("Warning: kernel/sys.c getpriority hunk dry-run failed; keeping baseline kernel/sys.c")
+                      print(f"Warning: kernel/sys.c getpriority hunk --dry-run failed ({res.stderr.decode(errors='replace').strip()}); keeping baseline kernel/sys.c")
               if not added:
                   return base_block
               all_hunks = sorted(base_hunks + added, key=lambda x: x["old_s"])
@@ -436,15 +506,15 @@ jobs:
           assert len(mi17_blocks) >= 25, f"Expected >=25 blocks, got {len(mi17_blocks)}"
 
           hook_files = {"fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c"}
-          strip_susfs_selinux_hide_files = {"security/selinux/hooks.c", "security/selinux/selinuxfs.c"}
+          selinux_filter_files = {"security/selinux/hooks.c", "security/selinux/selinuxfs.c"}
 
           kept_blocks = []
           existing_fnames = set()
           services_handled = False
           for fname, block in mi17_blocks:
               existing_fnames.add(fname)
-              if fname in strip_susfs_selinux_hide_files:
-                  print(f"Stripped SuSFS selinux_hide hunks from {fname} (switching to native BakaSU selinux_hide_auto.c)")
+              if fname in selinux_filter_files:
+                  apply_filtered_selinux_block(fname, block, new_map.get(fname, ""), "kernel_prep")
                   continue
               if fname == "fs/Makefile":
                   subprocess.run(
@@ -452,6 +522,24 @@ jobs:
                       input=block.encode(), check=True
                   )
                   print("Applied SuSFS fs/Makefile hunk to kernel_prep for unified diff")
+                  continue
+              if fname == "scripts/kallsyms.c":
+                  chosen = block
+                  if fname in new_map and old_map.get(fname) != new_map[fname]:
+                      res = subprocess.run(
+                          ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
+                          input=new_map[fname].encode(), capture_output=True
+                      )
+                      if res.returncode == 0:
+                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before compile-time kallsyms hardening")
+                          chosen = new_map[fname]
+                      else:
+                          print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
+                  subprocess.run(
+                      ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
+                      input=chosen.encode(), check=True
+                  )
+                  harden_scripts_kallsyms_file(pathlib.Path("kernel_prep/scripts/kallsyms.c"))
                   continue
               if fname == "security/selinux/ss/services.c":
                   chosen = block
@@ -463,6 +551,8 @@ jobs:
                       if res.returncode == 0:
                           print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before services.c patches")
                           chosen = new_map[fname]
+                      else:
+                          print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
                   subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
                       input=chosen.encode(), check=True
@@ -489,16 +579,12 @@ jobs:
                   if res.returncode == 0:
                       print(f"Upgraded {fname} in-place in mi17_sm8850.patch to SuSFS {latest_susfs_sha[:7]}")
                       block = new_map[fname]
-              if fname == "scripts/kallsyms.c":
-                  block = fix_scripts_kallsyms_p(block)
+                  else:
+                      print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
               if fname == "kernel/kallsyms.c" and '"susfs"' in block and '"nomount"' not in block:
                   new_lines = []
                   n_rep = 0
-                  repl = (
-                      r'(strstr(\1, "susfs") || strstr(\1, "nomount") || strstr(\1, "bbg_"))'
-                      if enable_bbg
-                      else r'(strstr(\1, "susfs") || strstr(\1, "nomount"))'
-                  )
+                  repl = r'(strstr(\1, "susfs") || strstr(\1, "nomount"))'
                   for line in block.splitlines(keepends=True):
                       if line.startswith("+") and not line.startswith("+++"):
                           line, c = re.subn(r'strstr\(([^,()]+),\s*"susfs"\)', repl, line)
@@ -506,8 +592,7 @@ jobs:
                       new_lines.append(line)
                   if n_rep:
                       block = "".join(new_lines)
-                      covered = "nomount and bbg_" if enable_bbg else "nomount"
-                      print(f"Extended kernel/kallsyms.c symbol hiding ({n_rep} site(s)) to cover {covered}")
+                      print(f"Extended kernel/kallsyms.c symbol hiding ({n_rep} site(s)) to cover nomount")
               kept_blocks.append([fname, block])
 
           if not services_handled:
@@ -520,7 +605,7 @@ jobs:
                   ("int", "context_struct_to_string", False),
               ])
 
-          # Export required SELinux symbols in stock hooks.c & selinuxfs.c for BakaSU selinux_hide_auto.c
+          # Export required SELinux symbols in hooks.c & selinuxfs.c for BakaSU selinux_hide_auto.c
           export_static_functions(pathlib.Path("kernel_prep/security/selinux/hooks.c"), [
               ("int", "inode_doinit_with_dentry", True),
               ("int", "selinux_inode_setxattr", True),
@@ -533,17 +618,25 @@ jobs:
                   fname not in existing_fnames
                   and fname not in old_map
                   and fname not in hook_files
-                  and fname not in strip_susfs_selinux_hide_files
+                  and fname not in selinux_filter_files
               ):
-                  if fname == "scripts/kallsyms.c":
-                      new_block = fix_scripts_kallsyms_p(new_block)
                   res = subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
                       input=new_block.encode(), capture_output=True
                   )
                   if res.returncode == 0:
-                      print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_susfs_sha[:7]})")
-                      kept_blocks.append([fname, new_block])
+                      if fname == "scripts/kallsyms.c":
+                          subprocess.run(
+                              ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
+                              input=new_block.encode(), check=True
+                          )
+                          harden_scripts_kallsyms_file(pathlib.Path("kernel_prep/scripts/kallsyms.c"))
+                          print(f"Added and hardened new SuSFS file {fname} ({latest_susfs_sha[:7]})")
+                      else:
+                          print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_susfs_sha[:7]})")
+                          kept_blocks.append([fname, new_block])
+                  else:
+                      print(f"Warning: --dry-run failed for new SuSFS file {fname} ({latest_susfs_sha[:7]}), skipping: {res.stderr.decode(errors='replace').strip()}")
 
           mi17_patch.write_text("".join(b[1] for b in kept_blocks), encoding="utf-8")
           PYEOF
@@ -566,7 +659,7 @@ jobs:
           # END_SUSFS_PRIORITY_UID_FALLBACK
           EOF
 
-          # 5b. Patch BakaSU's selinux_hide_auto.c to hide ROM-baked adbroot and mask ROM-baked shell -> su transition
+          # 5b. Patch BakaSU's selinux_hide_auto.c to hide ROM-baked adbroot and mask shell -> su for app UIDs (>= 10000)
           cat << 'EOF' > scripts/patch_bakasu_selinux_hide.py
           #!/usr/bin/env python3
           import pathlib
@@ -582,16 +675,29 @@ jobs:
           src = auto_c.read_text(encoding="utf-8", errors="replace")
           changed = False
 
-          # 1. Reject ROM-baked adbroot in string_to_context_struct() and backup_string_to_context_struct()
+          m_inc = re.search(r"^#include\s+", src, flags=re.MULTILINE)
+          assert m_inc, f"Could not locate #include block in {auto_c}"
+          extra_incs = "".join(
+              f"{inc}\n" for inc in ("#include <linux/cred.h>", "#include <linux/preempt.h>")
+              if inc not in src
+          )
+          if extra_incs:
+              src = src[:m_inc.start()] + extra_incs + src[m_inc.start():]
+              changed = True
+
+          # 1. Reject ROM-baked adbroot for app UIDs (>= 10000) in string_to_context_struct() and backup_string_to_context_struct()
           if '"adbroot"' not in src:
               pat_adb = re.compile(
                   r"(typdatum\s*=\s*symtab_search\(&pol->p_types,\s*scontextp\);\s*\n"
                   r"[ \t]*if\s*\(!typdatum\s*\|\|\s*typdatum->attribute)(\))"
               )
-              src, n_adb = pat_adb.subn(r'\1 || !strcmp(scontextp, "adbroot")\2', src)
+              src, n_adb = pat_adb.subn(
+                  r'\1 || (in_task() && current_uid().val >= 10000 && !strcmp(scontextp, "adbroot"))\2',
+                  src,
+              )
               assert n_adb >= 2, f"Expected >=2 p_types checks in selinux_hide_auto.c, patched {n_adb}"
               changed = True
-              print(f"patch_bakasu_selinux_hide: hid adbroot at {n_adb} site(s) in selinux_hide_auto.c")
+              print(f"patch_bakasu_selinux_hide: hid adbroot (UID >= 10000) at {n_adb} site(s) in selinux_hide_auto.c")
           else:
               print("patch_bakasu_selinux_hide: adbroot already hidden in selinux_hide_auto.c")
 
@@ -601,7 +707,7 @@ jobs:
                   r"(?P<indent>[ \t]*)(?P<stmt>length\s*=\s*scnprintf\s*\(\s*buf,\s*SIMPLE_TRANSACTION_LIMIT,\s*\"%x %x %x %x %u %x\",\s*avd\.allowed\b)"
               )
               src, n_su = pat_access.subn(
-                  r'\g<indent>if (strstr(scon, ":shell:") && strstr(tcon, ":su:"))\n'
+                  r'\g<indent>if (in_task() && current_uid().val >= 10000 && strstr(scon, ":shell:") && strstr(tcon, ":su:"))\n'
                   r'\g<indent>    avd.allowed = 0;\n'
                   r'\g<indent>\g<stmt>',
                   src,
@@ -609,7 +715,7 @@ jobs:
               )
               assert n_su == 1, f"Expected 1 my_write_access scnprintf site in selinux_hide_auto.c, patched {n_su}"
               changed = True
-              print("patch_bakasu_selinux_hide: masked shell -> su transition in my_write_access()")
+              print("patch_bakasu_selinux_hide: masked shell -> su transition (UID >= 10000) in my_write_access()")
           else:
               print("patch_bakasu_selinux_hide: shell -> su already masked in selinux_hide_auto.c")
 
@@ -619,13 +725,13 @@ jobs:
           chmod +x scripts/patch_bakasu_selinux_hide.py
 
           # 6. Hook arch/arm64/Makefile to deduplicate KSU_SUSFS_PRIORITY_UID_FILTER, sync flags,
-          #    clean driver version & apply adbroot hiding to BakaSU's selinux_hide_auto.c
+          #    clean driver version & apply fail-fast adbroot/shell->su hiding to BakaSU's selinux_hide_auto.c
           cat << 'EOF' >> arch/arm64/Makefile
 
           # Sync BakaSU with SuSFS Priority UID Filter, hide adbroot in selinux_hide_auto.c & clean driver version string
           _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
             if [ -f "$(srctree)/scripts/patch_bakasu_selinux_hide.py" ]; then \
-              python3 "$(srctree)/scripts/patch_bakasu_selinux_hide.py" "$(srctree)/KernelSU" >&2 || true; \
+              python3 "$(srctree)/scripts/patch_bakasu_selinux_hide.py" "$(srctree)/KernelSU" >&2 || echo "PATCH_SELINUX_HIDE_FAILED"; \
             fi; \
             if grep -q "BEGIN_SUSFS_PRIORITY_UID_FALLBACK" "$(srctree)/fs/nomount/Kconfig" 2>/dev/null && \
                grep -rq "config KSU_SUSFS_PRIORITY_UID_FILTER" "$(srctree)/KernelSU" 2>/dev/null; then \
@@ -646,6 +752,9 @@ jobs:
               fi; \
             done; \
           fi)
+          ifneq ($(findstring PATCH_SELINUX_HIDE_FAILED,$(_SYNC_BAKASU_V24)),)
+          $(error patch_bakasu_selinux_hide.py failed; aborting build early)
+          endif
           EOF
 
           echo "ccflags-y += -Wno-error" >> fs/nomount/Makefile
@@ -653,6 +762,7 @@ jobs:
           # 7. Append NoMount and active SuSFS 2.4 flags (keep GKI IKCONFIG/IKCONFIG_PROC intact for Android VINTF boot)
           cat << 'EOF' >> arch/arm64/configs/gki_defconfig
           CONFIG_KSU=y
+          # CONFIG_KSU_DEBUG is not set
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_SUS_PATH=y
           CONFIG_KSU_SUSFS_SUS_MOUNT=y
@@ -669,7 +779,7 @@ jobs:
 
           # 8. Remove any stray patch backup files, stage ONLY the new/combined files, and verify 0 duplicates
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
-          git add fs scripts/patch_bakasu_selinux_hide.py security/selinux/hooks.c security/selinux/selinuxfs.c security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          git add fs scripts/kallsyms.c scripts/patch_bakasu_selinux_hide.py security/selinux/hooks.c security/selinux/selinuxfs.c security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
           echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
           git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
           cd ..
@@ -699,20 +809,13 @@ jobs:
             url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${FORK_REPO}".insteadOf \
             "https://github.com/${FORK_REPO}"
 
-      - name: Build Kernel via Kokuban CI Center (NoBBG Default for Canoe WebUI X)
+      - name: Build Kernel via Kokuban CI Center
         working-directory: ci_center
         run: |
           chmod +x ./kokuban
-          if [ "$ENABLE_BBG" = "true" ]; then
-            echo "Building WITH Baseband-Guard (--with-bbg)"
-            BBG_ARGS=(--with-bbg)
-          else
-            echo "Building WITHOUT Baseband-Guard (--no-bbg, Canoe WebUI X compatible)"
-            BBG_ARGS=(--no-bbg)
-          fi
           ./kokuban build mi17_sm8850 bakasu bakasu \
             --with-susfs \
-            "${BBG_ARGS[@]}" \
+            --no-bbg \
             --no-hybridmount \
             --local-root "$GITHUB_WORKSPACE/kokuban-work"
 
@@ -727,7 +830,7 @@ jobs:
             echo "No kokuban build log found under $GITHUB_WORKSPACE/kokuban-work/logs"
           fi
 
-      - name: Collect Kernel ZIP, Verify Native selinux_hide & Symbols, and Fetch Matching BakaSU Manager APK
+      - name: Collect Kernel ZIP, Verify Hardening & Symbols, and Fetch Matching BakaSU Manager APK
         run: |
           mkdir -p "$GITHUB_WORKSPACE/artifact_out"
           KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
@@ -746,16 +849,27 @@ jobs:
               echo "ERROR: ksu_selinux_hide_running still found in $HOOKS_C (BakaSU compiled selinux_hide_susfs.c instead of selinux_hide_auto.c)!"
               exit 1
             fi
-            echo "Verified stock hooks.c active (no ksu_selinux_hide_running) -> BakaSU compiled native selinux_hide_auto.c"
+            echo "Verified hooks.c has no ksu_selinux_hide_running -> BakaSU compiled native selinux_hide_auto.c"
           fi
 
-          # Verify BakaSU selinux_hide_auto.c hides ROM-baked adbroot and masks shell -> su
+          # Verify compile-time scripts/kallsyms.c hardening (substring strstr + nomount)
+          SCRIPTS_KSYM=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/scripts/kallsyms.c" | head -n 1)
+          if [ -n "$SCRIPTS_KSYM" ] && grep -q "ksu_susfs_prefixes" "$SCRIPTS_KSYM"; then
+            if grep -q "strstr(" "$SCRIPTS_KSYM" && grep -q '"nomount"' "$SCRIPTS_KSYM"; then
+              echo "Verified scripts/kallsyms.c hardened with substring strstr() and nomount stripping"
+            else
+              echo "ERROR: scripts/kallsyms.c missing strstr() or nomount hardening!"
+              exit 1
+            fi
+          fi
+
+          # Verify BakaSU selinux_hide_auto.c hides ROM-baked adbroot and masks shell -> su with UID >= 10000 guards
           AUTO_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c" | head -n 1)
           if [ -n "$AUTO_C" ]; then
-            if grep -q '"adbroot"' "$AUTO_C" && grep -q '":su:"' "$AUTO_C"; then
-              echo "Verified BakaSU selinux_hide_auto.c patched to hide adbroot and mask shell -> su"
+            if grep -q '"adbroot"' "$AUTO_C" && grep -q '":su:"' "$AUTO_C" && grep -q 'current_uid().val >= 10000' "$AUTO_C"; then
+              echo "Verified BakaSU selinux_hide_auto.c patched with UID-guarded adbroot and shell -> su masking"
             else
-              echo "ERROR: BakaSU selinux_hide_auto.c missing adbroot or shell -> su patch!"
+              echo "ERROR: BakaSU selinux_hide_auto.c missing UID-guarded adbroot or shell -> su patch!"
               exit 1
             fi
           fi
@@ -797,30 +911,65 @@ jobs:
           SUSFS_VER=${SUSFS_VER:-latest}
           echo "Compiled with SuSFS version: $SUSFS_VER"
 
-          # Verify compiled .config flags and kernel build identity
+          # Verify compiled .config flags and guarantee zero BBG presence (keeps efisp writable)
           BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
           if [ -n "$BUILD_CFG" ]; then
-            echo "=== Compiled KSU / SuSFS / NoMount / BBG / Hardening flags ==="
-            grep -E '^(# )?CONFIG_(KSU|KSU_SUSFS|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
-            if [ "$ENABLE_BBG" != "true" ]; then
-              if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD)=y|^CONFIG_LSM=.*baseband_guard' "$BUILD_CFG"; then
-                echo "ERROR: Baseband-Guard was still compiled into .config despite ENABLE_BBG=false!"
-                exit 1
-              fi
-              echo "Verified Baseband-Guard is NOT enabled in .config -> Canoe WebUI X partition writes allowed"
+            echo "=== Compiled KSU / SuSFS / NoMount / Hardening flags ==="
+            grep -E '^(# )?CONFIG_(KSU|KSU_DEBUG|KSU_SUSFS|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
+            if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD)=y|^CONFIG_LSM=.*baseband_guard' "$BUILD_CFG"; then
+              echo "ERROR: Baseband-Guard leaked into .config!"
+              exit 1
+            fi
+            echo "Verified Baseband-Guard is completely absent from .config"
+          fi
+
+          # Audit SuSFS Kconfig & CMD_SUSFS_* ioctl parity against compiled source (informational)
+          if [ -n "$BUILD_CFG" ] && [ -n "$SUSFS_H" ]; then
+            KERNEL_ROOT=$(dirname "$(dirname "$(dirname "$SUSFS_H")")")
+            if [ -f "$KERNEL_ROOT/fs/susfs.c" ]; then
+              echo "=== SuSFS Kconfig & ioctl parity audit ==="
+              python3 - "$KERNEL_ROOT" "$BUILD_CFG" << 'PYEOF'
+          import pathlib, re, sys
+          kroot = pathlib.Path(sys.argv[1])
+          cfg_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+          enabled_cfgs = set(re.findall(r"^(CONFIG_KSU_SUSFS_[A-Z0-9_]+)=y$", cfg_text, flags=re.MULTILINE))
+          src_cfgs = set()
+          for rel in ("fs/susfs.c", "include/linux/susfs.h", "include/linux/susfs_def.h"):
+              p = kroot / rel
+              if p.exists():
+                  src_cfgs.update(re.findall(r"\bCONFIG_KSU_SUSFS_[A-Z0-9_]+\b", p.read_text(encoding="utf-8", errors="replace")))
+          missing_cfgs = sorted(c for c in src_cfgs - enabled_cfgs if c != "CONFIG_KSU_SUSFS_SUS_SU")
+          print(f"SuSFS configs enabled in .config: {len(enabled_cfgs)}")
+          if missing_cfgs:
+              print(f"WARNING: SuSFS Kconfig option(s) in source not enabled in .config: {missing_cfgs}")
+          else:
+              print("All active SuSFS source Kconfig options are enabled in .config")
+          def_h = kroot / "include/linux/susfs_def.h"
+          ksu_k = kroot / "KernelSU/kernel"
+          if def_h.exists() and ksu_k.exists():
+              cmds = sorted(set(re.findall(r"#define\s+(CMD_SUSFS_[A-Z0-9_]+)\b", def_h.read_text(encoding="utf-8", errors="replace"))))
+              ksu_blob = "\n".join(
+                  f.read_text(encoding="utf-8", errors="replace")
+                  for f in ksu_k.rglob("*.[ch]")
+              )
+              unwired = [c for c in cmds if c not in ksu_blob]
+              if unwired:
+                  print(f"WARNING: Upstream SuSFS ioctl command(s) not yet referenced in BakaSU KernelSU/kernel/: {unwired}")
+              else:
+                  print(f"All {len(cmds)} CMD_SUSFS_* ioctl commands are referenced in BakaSU")
+          PYEOF
             fi
           fi
+
           COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
           if [ -n "$COMPILE_H" ]; then
             echo "=== Compiled kernel build identity ==="
             grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
           fi
 
-          # 1. Copy compiled AnyKernel3 ZIP with BakaSU, SuSFS, and BBG/NoBBG tag in the filename
-          BBG_TAG="NoBBG"
-          [ "$ENABLE_BBG" = "true" ] && BBG_TAG="BBG"
+          # 1. Copy compiled AnyKernel3 ZIP with BakaSU and SuSFS version tags in the filename
           find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${BBG_TAG}-NoMount.zip" \;
+            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-NoMount.zip" \;
 
           # 2. Fetch the matching arm64-v8a BakaSU Manager APK from nightly.link (with GitHub Releases fallback)
           mkdir -p /tmp/bakasu_apk
