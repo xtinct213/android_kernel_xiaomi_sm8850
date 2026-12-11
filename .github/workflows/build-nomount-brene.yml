@@ -1,12 +1,31 @@
-name: Build SM8850 (Latest BakaSU + Latest SuSFS + BRENE + NoMount + Manager APK)
+name: Build SM8850 (Latest BakaSU + Latest SuSFS + Private Manager + BRENE + NoMount)
 
 on:
   workflow_dispatch:
+    inputs:
+      build_private_manager:
+        description: "Build private BakaSU Manager APK (custom package + private signing key bound to kernel)"
+        required: false
+        default: true
+        type: boolean
+      manager_package_name:
+        description: "Custom Manager applicationId (used when build_private_manager=true)"
+        required: false
+        default: "io.xtinct.syshelper"
+        type: string
+      manager_app_name:
+        description: "Custom Manager display label (used when build_private_manager=true)"
+        required: false
+        default: "SysHelper"
+        type: string
 
 env:
   FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
   KBUILD_BUILD_USER: "build-user"
   KBUILD_BUILD_HOST: "build-host"
+  BUILD_PRIVATE_MANAGER: ${{ inputs.build_private_manager == false && 'false' || 'true' }}
+  MGR_PKG: ${{ inputs.manager_package_name || 'io.xtinct.syshelper' }}
+  MGR_NAME: ${{ inputs.manager_app_name || 'SysHelper' }}
 
 jobs:
   build-kernel:
@@ -26,6 +45,154 @@ jobs:
             build-essential libssl-dev libelf-dev libdw-dev dwarves python3 \
             ccache rsync jq cpio kmod clang lld llvm
 
+      - name: Set up JDK 21 (for Private BakaSU Manager build)
+        if: env.BUILD_PRIVATE_MANAGER == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build Private BakaSU Manager APK (Custom Package + Private Keystore)
+        if: env.BUILD_PRIVATE_MANAGER == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.MANAGER_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.MANAGER_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.MANAGER_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MANAGER_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifact_out" /tmp/mgr_keys /tmp/ksud_dl
+
+          # 1. Prepare private signing keystore (persistent GitHub Secret or runner-only ephemeral fallback)
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > /tmp/mgr_keys/mgr.jks
+            STORE_PASS="${KEYSTORE_PASS:?MANAGER_KEYSTORE_PASSWORD secret is required}"
+            ALIAS="${KEY_ALIAS_SECRET:-mgr}"
+            K_PASS="${KEY_PASS:-$STORE_PASS}"
+            echo "Using persistent private keystore from GitHub Secrets (alias: $ALIAS)"
+          else
+            echo "::warning::MANAGER_KEYSTORE_B64 secret not configured — generating an ephemeral runner-only keystore. Configure GitHub Secrets for seamless future APK updates."
+            STORE_PASS=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+            K_PASS="$STORE_PASS"
+            ALIAS="mgr"
+            keytool -genkeypair -noprompt -keystore /tmp/mgr_keys/mgr.jks \
+              -storepass "$STORE_PASS" -keypass "$K_PASS" -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android, OU=System, O=Android, L=Mountain View, ST=CA, C=US"
+          fi
+
+          # 2. Extract exact DER X.509 certificate length (hex) & SHA-256 for BakaSU kernel apk_sign.c
+          keytool -exportcert -keystore /tmp/mgr_keys/mgr.jks \
+            -alias "$ALIAS" -storepass "$STORE_PASS" -file /tmp/mgr_keys/mgr.der
+          python3 - << 'PYEOF'
+          import hashlib, json, os, pathlib
+          der = pathlib.Path("/tmp/mgr_keys/mgr.der").read_bytes()
+          info = {
+              "size_dec": len(der),
+              "size_hex": hex(len(der)),
+              "sha256": hashlib.sha256(der).hexdigest(),
+              "package_name": os.environ["MGR_PKG"],
+              "app_name": os.environ["MGR_NAME"],
+          }
+          pathlib.Path("/tmp/mgr_keys/custom_manager_sig.json").write_text(
+              json.dumps(info, indent=2) + "\n", encoding="utf-8"
+          )
+          print(f"Private Manager identity: pkg={info['package_name']} size={info['size_hex']} ({info['size_dec']}B) sha256={info['sha256']}")
+          PYEOF
+
+          # 3. Clone BakaSU (full commit graph via treeless clone so git rev-list versionCode is accurate)
+          git clone --filter=blob:none -b main https://github.com/Baka-SU/BakaSU.git bakasu_mgr
+          COUNT=$(git -C bakasu_mgr rev-list --count HEAD)
+          MGR_VER=$((30000 + COUNT))
+          echo "Building Private BakaSU Manager v${MGR_VER} ($(git -C bakasu_mgr log -1 --oneline))"
+
+          # 4. Download matching arm64-v8a ksud binary into manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/ksud-aarch64-linux-android.zip" \
+            -o /tmp/ksud_dl/ksud.zip
+          unzip -o /tmp/ksud_dl/ksud.zip -d /tmp/ksud_dl/
+          KSUD_BIN=$(find /tmp/ksud_dl -type f \( -name "ksud" -o -name "libksud.so" \) | head -n 1)
+          if [ -z "$KSUD_BIN" ]; then
+            KSUD_BIN=$(find /tmp/ksud_dl -type f ! -name "*.zip" -exec sh -c 'file "$1" | grep -q ELF && echo "$1"' _ {} \; | head -n 1)
+          fi
+          [ -n "$KSUD_BIN" ] || { echo "ERROR: Could not locate ksud ELF binary in ksud-aarch64-linux-android.zip"; exit 1; }
+          mkdir -p bakasu_mgr/manager/app/src/main/jniLibs/arm64-v8a
+          cp -v "$KSUD_BIN" bakasu_mgr/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          chmod +x bakasu_mgr/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+
+          # 5. Apply custom package name & app display label cleanly (respecting native KSU_PACKAGE_NAME / KSU_NAME if present)
+          python3 - << 'PYEOF'
+          import os, pathlib, re
+          pkg = os.environ["MGR_PKG"]
+          app_name = os.environ["MGR_NAME"]
+          mgr_root = pathlib.Path("bakasu_mgr/manager")
+          gradle_app = mgr_root / "app" / "build.gradle.kts"
+          g_src = gradle_app.read_text(encoding="utf-8", errors="replace")
+          if "KSU_PACKAGE_NAME" not in g_src:
+              g_src, n = re.subn(r'(applicationId\s*=\s*")[^"]+(")', rf'\g<1>{pkg}\g<2>', g_src, count=1)
+              assert n == 1, "Could not patch applicationId in manager/app/build.gradle.kts"
+              gradle_app.write_text(g_src, encoding="utf-8")
+              print(f"Patched applicationId directly in build.gradle.kts -> {pkg}")
+          else:
+              print(f"build.gradle.kts natively reads KSU_PACKAGE_NAME -> {pkg}")
+          if "KSU_NAME" not in g_src:
+              for sxml in (mgr_root / "app" / "src" / "main" / "res").glob("values*/strings.xml"):
+                  stext = sxml.read_text(encoding="utf-8", errors="replace")
+                  new_stext, n = re.subn(
+                      r'(<string\s+name="app_name"[^>]*>)[^<]*(</string>)',
+                      rf'\g<1>{app_name}\g<2>',
+                      stext,
+                  )
+                  if n:
+                      sxml.write_text(new_stext, encoding="utf-8")
+              print(f"Patched app_name in strings.xml -> {app_name}")
+          PYEOF
+
+          # 6. Compile release APK via Gradle
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          cd bakasu_mgr/manager
+          chmod +x ./gradlew
+          KSU_PACKAGE_NAME="$MGR_PKG" KSU_NAME="$MGR_NAME" \
+            ./gradlew :app:assembleRelease --no-daemon \
+            -PKSU_PACKAGE_NAME="$MGR_PKG" \
+            -PKSU_NAME="$MGR_NAME"
+          cd "$GITHUB_WORKSPACE"
+
+          # 7. Select arm64-v8a (or universal) release APK, zipalign, and sign with APK Signature Scheme v2/v3
+          RAW_APK=$(find bakasu_mgr/manager/app/build/outputs/apk -type f -name "*release*.apk" \( -iname "*arm64*" -o -iname "*aarch64*" \) | head -n 1)
+          [ -z "$RAW_APK" ] && RAW_APK=$(find bakasu_mgr/manager/app/build/outputs/apk -type f -name "*release*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" ! -iname "*riscv*" | head -n 1)
+          [ -n "$RAW_APK" ] || { echo "ERROR: No release APK produced by Gradle!"; find bakasu_mgr/manager/app/build/outputs/apk -type f; exit 1; }
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/mgr_keys/aligned.apk
+          OUT_APK="$GITHUB_WORKSPACE/artifact_out/BakaSU-Private-${MGR_VER}-arm64-v8a.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/mgr_keys/mgr.jks \
+            --ks-pass "pass:$STORE_PASS" \
+            --ks-key-alias "$ALIAS" \
+            --key-pass "pass:$K_PASS" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            /tmp/mgr_keys/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
+          if [ -x "$BUILD_TOOLS/aapt2" ]; then
+            BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$OUT_APK" | head -n 5)
+            echo "$BADGING"
+            if ! echo "$BADGING" | grep -q "name='${MGR_PKG}'"; then
+              echo "ERROR: Built APK package name did not match expected '${MGR_PKG}'!"
+              exit 1
+            fi
+          fi
+
+          # 8. Immediately scrub private keystore & manager source from disk (keep only public cert JSON)
+          rm -rf /tmp/mgr_keys/mgr.jks /tmp/mgr_keys/mgr.der /tmp/mgr_keys/aligned.apk /tmp/ksud_dl bakasu_mgr
+
       - name: Checkout xtinct213/android_kernel_xiaomi_sm8850 (bakasu)
         uses: actions/checkout@v4
         with:
@@ -34,7 +201,7 @@ jobs:
           fetch-depth: 1
           path: kernel_prep
 
-      - name: Clone CI Center & Upgrade SuSFS + Hardening + Compile-Time selinux_hide + NoMount
+      - name: Clone CI Center & Upgrade SuSFS + Hardening + Native BakaSU selinux_hide + NoMount
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
@@ -48,11 +215,13 @@ jobs:
 
           # 2 & 3. Upgrade pinned SuSFS ref in ci_center,
           #        override mi17_sm8850 repo to dedicated fork & ensure BBG is absent in projects.json,
-          #        apply XtinctionKernel branding (without touching -dirty in ci_center),
           #        upgrade mi17_sm8850.patch in-place (including kernel/sys.c getpriority hunk),
-          #        keep Kokuban's kCFI-safe compile-time selinux_hide hooks in hooks.c & selinuxfs.c,
-          #        keep scripts/kallsyms.c on safe prefix matching while hiding nomount at runtime in kernel/kallsyms.c,
-          #        hide ROM-baked adbroot in services.c and mask shell -> su in selinuxfs.c for app UIDs (>= 10000)
+          #        strip selinux_hide hunks and their dependent hook-table hunks from hooks.c & selinuxfs.c
+          #        so BakaSU uses native selinux_hide_auto.c without undeclared wrapper symbols,
+          #        harden scripts/kallsyms.c (collision-free susfs/ksu_/nomount) & runtime kernel/kallsyms.c,
+          #        scrub CONFIG_KSU*/CONFIG_NOMOUNT* from /proc/config.gz at build time in kernel/Makefile,
+          #        hide ROM-baked adbroot type from app UIDs (>= 10000) in services.c,
+          #        and export all selinux_hide_auto.c target symbols cleanly without LTO suffixing
           FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" BAKASU_LATEST_SHA="$BAKASU_LATEST_SHA" python3 - << 'PYEOF'
           import json, os, pathlib, re, subprocess
 
@@ -119,7 +288,6 @@ jobs:
                           changed = True
               return changed
 
-          # Detect pinned SuSFS SHA
           old_susfs_sha = None
           if projects_path.exists():
               try:
@@ -164,7 +332,6 @@ jobs:
                   if updated != orig:
                       p.write_text(updated, encoding="utf-8")
 
-          # Override mi17_sm8850 repo to dedicated fork, ensure latest BakaSU ref, and guarantee BBG is absent
           if projects_path.exists():
               pdata = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
               projects_root = pdata.get("projects") if isinstance(pdata.get("projects"), dict) else pdata
@@ -245,23 +412,152 @@ jobs:
                       if n_fix:
                           print(f"Fixed upstream SuSFS undeclared 'p' in scripts/kallsyms.c ({n_fix} site(s))")
 
-              # 2. Keep upstream prefix matching (strncmp) so internal kallsyms lookups stay intact;
-              #    only add "nomount" prefix if ksu_susfs_prefixes is present
-              if '"nomount"' not in src and "ksu_susfs_prefixes" in src:
+              # 2. Inject collision-free substring filter right after the ksu_susfs_prefixes loop:
+              #    strips __func__.susfs_*, __func__.ksu_*, and nomount_* without ever matching stock checksum symbols
+              if 'strstr(name, "nomount")' not in src and "ksu_susfs_prefixes" in src:
                   m_arr = re.search(r"(ksu_susfs_prefixes\s*\[\s*\]\s*=\s*\{)([^}]*)(\};)", src, flags=re.DOTALL)
-                  if m_arr:
-                      body = m_arr.group(2)
-                      if re.search(r"\bNULL\b", body):
-                          new_body = re.sub(r"(\bNULL\b)", '"nomount", \\1', body, count=1)
-                      else:
-                          trimmed = body.rstrip()
-                          sep = "" if trimmed.endswith(",") else ","
-                          new_body = f'{trimmed}{sep} "nomount" '
-                      src = src[:m_arr.start(2)] + new_body + src[m_arr.end(2):]
-                      print('Added "nomount" prefix to compile-time scripts/kallsyms.c ksu_susfs_prefixes')
+                  search_start = m_arr.end() if m_arr else 0
+                  m_use = re.search(r"ksu_susfs_prefixes", src[search_start:])
+                  assert m_use, "Could not locate ksu_susfs_prefixes loop in scripts/kallsyms.c"
+                  win_start = search_start + m_use.start()
+                  m_ret = re.search(r"return\s+true\s*;", src[win_start:win_start + 600])
+                  assert m_ret, "Could not locate return true; inside ksu_susfs_prefixes loop in scripts/kallsyms.c"
+                  ins_pos = win_start + m_ret.end()
+                  inject = (
+                      '\n\tif (strstr(name, "susfs") || strstr(name, "ksu_") || strstr(name, "nomount"))\n'
+                      '\t\treturn true;'
+                  )
+                  src = src[:ins_pos] + inject + src[ins_pos:]
+                  print('Hardened scripts/kallsyms.c with collision-free substring filter (susfs / ksu_ / nomount)')
 
               if src != orig:
                   file_path.write_text(src, encoding="utf-8")
+
+          def patch_kernel_makefile_scrub_config_gz(kmake_path):
+              src = kmake_path.read_text(encoding="utf-8", errors="replace")
+              if "filechk_clean_config" in src:
+                  print("kernel/Makefile already scrubs CONFIG_KSU/CONFIG_NOMOUNT from config_data")
+                  return
+              pat = re.compile(
+                  r"^(\$\(obj\)/config_data:\s*\$\(KCONFIG_CONFIG\)\s*FORCE\s*\n)([ \t]*\$\(call\s+filechk,cat\))",
+                  flags=re.MULTILINE,
+              )
+              replacement = (
+                  "filechk_clean_config = grep -Ev '(^| )CONFIG_(KSU|NOMOUNT)([_= ]|$$)' $<\n\n"
+                  r"\1"
+                  "\t$(call filechk,clean_config)"
+              )
+              new_src, n = pat.subn(replacement, src, count=1)
+              assert n == 1, f"Could not locate $(obj)/config_data rule in {kmake_path}"
+              kmake_path.write_text(new_src, encoding="utf-8")
+              print("Patched kernel/Makefile to scrub CONFIG_KSU*/CONFIG_NOMOUNT* from /proc/config.gz at build time")
+
+          def apply_filtered_selinux_block(fname, base_block, new_block, repo_dir):
+              def extract_added_symbols(hunk_body):
+                  syms = set()
+                  for line in hunk_body.splitlines():
+                      if not line.startswith("+") or line.startswith("+++"):
+                          continue
+                      code = line[1:].strip()
+                      m_sym = re.match(
+                          r"^(?:static\s+|noinline\s+|__used\s+|const\s+|extern\s+)*"
+                          r"(?:struct\s+\w+\s*\*?|void|int|long|ssize_t|size_t|bool|unsigned\s+\w+|char\s*\*?)\s*\*?\s*"
+                          r"([A-Za-z_]\w*)\s*[\(\[=]",
+                          code,
+                      )
+                      if m_sym:
+                          name = m_sym.group(1)
+                          if name not in {"if", "for", "while", "switch", "return", "sizeof", "unlikely", "likely"}:
+                              syms.add(name)
+                  return syms
+
+              def build_filtered(block):
+                  if not block:
+                      return "", 0, 0
+                  hdr, hunks = split_hunks(block)
+                  dropped_idx = set()
+
+                  for i, h in enumerate(hunks):
+                      if re.search(r"selinux_hide|handle_selinux_|handle_sel_", h["raw"], flags=re.IGNORECASE):
+                          dropped_idx.add(i)
+
+                  changed = True
+                  while changed:
+                      changed = False
+                      dropped_syms = set()
+                      for i in dropped_idx:
+                          dropped_syms.update(extract_added_symbols(hunks[i]["body"]))
+                      if not dropped_syms:
+                          break
+                      sym_pat = re.compile(r"\b(?:" + "|".join(re.escape(s) for s in dropped_syms) + r")\b")
+                      for i, h in enumerate(hunks):
+                          if i not in dropped_idx:
+                              added_lines = "\n".join(
+                                  l[1:] for l in h["body"].splitlines()
+                                  if l.startswith("+") and not l.startswith("+++")
+                              )
+                              if sym_pat.search(added_lines):
+                                  dropped_idx.add(i)
+                                  changed = True
+
+                  kept = [h for i, h in enumerate(hunks) if i not in dropped_idx]
+                  dropped_count = len(dropped_idx)
+
+                  if kept and all(
+                      all(
+                          not l.startswith("+") or l.startswith("+++") or re.match(r"^\+\s*(?:#|$|/\*|\*)", l)
+                          for l in h["body"].splitlines()
+                      )
+                      for h in kept
+                  ):
+                      dropped_count += len(kept)
+                      kept = []
+                  if not kept:
+                      return "", 0, dropped_count
+                  out = [hdr]
+                  cum_delta = 0
+                  for h in kept:
+                      new_s = h["old_s"] + cum_delta
+                      old_part = f"-{h['old_s']},{h['old_l']}" if h["old_l_str"] is not None else f"-{h['old_s']}"
+                      new_part = f"+{new_s},{h['new_l']}" if h["new_l_str"] is not None else f"+{new_s}"
+                      out.append(f"@@ {old_part} {new_part} @@{h['tail']}\n{h['body']}")
+                      cum_delta += (h["new_l"] - h["old_l"])
+                  return "".join(out), len(kept), dropped_count
+
+              candidates = []
+              if new_block and new_block != base_block:
+                  candidates.append((f"SuSFS {latest_susfs_sha[:7]}", new_block))
+              if base_block:
+                  candidates.append(("baseline mi17_sm8850.patch", base_block))
+
+              for label, blk in candidates:
+                  filtered_diff, n_kept, n_dropped = build_filtered(blk)
+                  if n_kept == 0:
+                      print(f"Stripped all {n_dropped} selinux_hide/dependent hunk(s) from {fname} ({label}; switching to native BakaSU selinux_hide_auto.c)")
+                      return
+                  res = subprocess.run(
+                      ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward"],
+                      input=filtered_diff.encode(), capture_output=True
+                  )
+                  if res.returncode == 0:
+                      subprocess.run(
+                          ["patch", "-d", repo_dir, "-p1", "--forward", "--no-backup-if-mismatch"],
+                          input=filtered_diff.encode(), check=True
+                      )
+                      fpath = pathlib.Path(repo_dir) / fname
+                      fsrc = fpath.read_text(encoding="utf-8", errors="replace")
+                      if "susfs" in filtered_diff.lower():
+                          m_inc = re.search(r"^#include\s+", fsrc, flags=re.MULTILINE)
+                          if m_inc:
+                              needed_incs = re.findall(r"^\+\s*(#include\s+<linux/susfs[^>]*>)", blk, flags=re.MULTILINE)
+                              add_incs = "".join(f"{inc}\n" for inc in dict.fromkeys(needed_incs) if inc not in fsrc)
+                              if add_incs:
+                                  fpath.write_text(fsrc[:m_inc.start()] + add_incs + fsrc[m_inc.start():], encoding="utf-8")
+                      print(f"Filtered {fname} ({label}): stripped {n_dropped} selinux_hide/dependent hunk(s), retained {n_kept} non-selinux_hide hunk(s)")
+                      return
+                  else:
+                      print(f"Warning: filtered {fname} ({label}) --dry-run failed: {res.stderr.decode(errors='replace').strip()}")
+              print(f"Fell back to stock {fname} (all SuSFS hunks skipped; native BakaSU selinux_hide_auto.c active)")
 
           def merge_sys_c_priority_hunks(base_block, new_block, repo_dir):
               if not new_block:
@@ -344,32 +640,63 @@ jobs:
               services_path.write_text(src[:fn_start] + new_fn + src[fn_end:], encoding="utf-8")
               print("Patched security/selinux/ss/services.c to hide adbroot from app UIDs (>= 10000)")
 
-          def patch_selinuxfs_hide_shell_su(selinuxfs_path):
+          def export_static_functions(file_path, targets):
+              src = file_path.read_text(encoding="utf-8", errors="replace")
+              for ret_type, fn_name, required in targets:
+                  fwd_pat = re.compile(
+                      rf"^static\s+({ret_type}\s+{fn_name}\s*\([^;{{}}]*\)\s*;)",
+                      flags=re.MULTILINE,
+                  )
+                  src, fwd_n = fwd_pat.subn(r"\1", src)
+
+                  if re.search(rf"^noinline\s+__used\s+{ret_type}\s+{fn_name}\s*\(", src, flags=re.MULTILINE):
+                      print(f"{fn_name} already exported as noinline __used in {file_path}")
+                      continue
+
+                  def_pat = re.compile(
+                      rf"^static\s+(?:noinline\s+)?({ret_type}\s+{fn_name}\s*\([^;{{}}]*\))(\s*\{{)",
+                      flags=re.MULTILINE,
+                  )
+                  m = def_pat.search(src)
+                  if not m:
+                      if required:
+                          raise AssertionError(f"Required static function {fn_name} not found in {file_path}")
+                      print(f"Warning: static definition of {fn_name} not found in {file_path}")
+                      continue
+                  sig, brace = m.group(1), m.group(2)
+                  has_proto = fwd_n > 0 or bool(
+                      re.search(rf"^{ret_type}\s+{fn_name}\s*\([^;{{}}]*\)\s*;", src, flags=re.MULTILINE)
+                  )
+                  proto = "" if has_proto else f"{sig};\n"
+                  src = src[:m.start()] + f"{proto}noinline __used {sig}{brace}" + src[m.end():]
+                  print(f"Promoted {fn_name} in {file_path} to non-static noinline __used")
+              file_path.write_text(src, encoding="utf-8")
+
+          def export_selinuxfs_symbols(selinuxfs_path):
               src = selinuxfs_path.read_text(encoding="utf-8", errors="replace")
-              if '":su:"' in src:
-                  print("security/selinux/selinuxfs.c already masks shell -> su")
-                  return
-              m_inc = re.search(r"^#include\s+", src, flags=re.MULTILINE)
-              assert m_inc, "Could not locate #include block in security/selinux/selinuxfs.c"
-              extra_incs = "".join(
-                  f"{inc}\n" for inc in ("#include <linux/cred.h>", "#include <linux/preempt.h>")
-                  if inc not in src
-              )
-              if extra_incs:
-                  src = src[:m_inc.start()] + extra_incs + src[m_inc.start():]
-              pat = re.compile(
-                  r"(?P<indent>[ \t]*)(?P<stmt>length\s*=\s*scnprintf\s*\(\s*buf,\s*SIMPLE_TRANSACTION_LIMIT,\s*\"%x %x %x %x %u %x\",\s*avd\.allowed\b)"
-              )
-              src, n = pat.subn(
-                  r'\g<indent>if (unlikely(in_task() && current_uid().val >= 10000 && scon && tcon && strstr(scon, ":shell:") && strstr(tcon, ":su:")))\n'
-                  r'\g<indent>\tavd.allowed = 0;\n'
-                  r'\g<indent>\g<stmt>',
-                  src,
-                  count=1,
-              )
-              assert n == 1, f"Expected 1 sel_write_access scnprintf site in {selinuxfs_path}, patched {n}"
+              patterns = [
+                  (
+                      "write_op",
+                      re.compile(
+                          r"^static\s+(ssize_t\s*\(\*(?:const\s+)?write_op\[\]\)\s*\([^;{}=]*\))\s*=\s*\{",
+                          flags=re.MULTILINE,
+                      ),
+                  ),
+                  (
+                      "sel_handle_status_ops",
+                      re.compile(
+                          r"^static\s+((?:const\s+)?struct\s+file_operations\s+sel_handle_status_ops)\s*=\s*\{",
+                          flags=re.MULTILINE,
+                      ),
+                  ),
+              ]
+              for sym_name, pat in patterns:
+                  m = pat.search(src)
+                  assert m, f"Could not locate static {sym_name} in {selinuxfs_path}"
+                  decl = m.group(1)
+                  src = src[:m.start()] + f"extern {decl};\n__used {decl} = {{" + src[m.end():]
+                  print(f"Promoted {sym_name} in {selinuxfs_path} to non-static __used")
               selinuxfs_path.write_text(src, encoding="utf-8")
-              print("Patched security/selinux/selinuxfs.c to mask shell -> su for app UIDs (>= 10000)")
 
           patch_rel = "kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
           old_map, new_map = {}, {}
@@ -393,26 +720,16 @@ jobs:
           print(f"Parsed {len(mi17_blocks)} file blocks from mi17_sm8850.patch")
           assert len(mi17_blocks) >= 25, f"Expected >=25 blocks, got {len(mi17_blocks)}"
 
-          # Keep Kokuban's BakaSU-adapted hook files (including compile-time selinux_hide in hooks.c & selinuxfs.c)
-          hook_files = {
-              "fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c",
-              "kernel/sys.c", "fs/read_write.c",
-              "security/selinux/hooks.c", "security/selinux/selinuxfs.c",
-          }
+          hook_files = {"fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c"}
+          selinux_filter_files = {"security/selinux/hooks.c", "security/selinux/selinuxfs.c"}
 
           kept_blocks = []
           existing_fnames = set()
           services_handled = False
-          selinuxfs_handled = False
           for fname, block in mi17_blocks:
               existing_fnames.add(fname)
-              if fname == "security/selinux/selinuxfs.c":
-                  subprocess.run(
-                      ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
-                      input=block.encode(), check=True
-                  )
-                  patch_selinuxfs_hide_shell_su(pathlib.Path("kernel_prep/security/selinux/selinuxfs.c"))
-                  selinuxfs_handled = True
+              if fname in selinux_filter_files:
+                  apply_filtered_selinux_block(fname, block, new_map.get(fname, ""), "kernel_prep")
                   continue
               if fname == "fs/Makefile":
                   subprocess.run(
@@ -429,7 +746,7 @@ jobs:
                           input=new_map[fname].encode(), capture_output=True
                       )
                       if res.returncode == 0:
-                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before kallsyms prefix patch")
+                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before compile-time kallsyms hardening")
                           chosen = new_map[fname]
                       else:
                           print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
@@ -447,7 +764,7 @@ jobs:
                           input=new_map[fname].encode(), capture_output=True
                       )
                       if res.returncode == 0:
-                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before services.c patch")
+                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before services.c patches")
                           chosen = new_map[fname]
                       else:
                           print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
@@ -455,7 +772,14 @@ jobs:
                       ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
                       input=chosen.encode(), check=True
                   )
-                  patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+                  services_file = pathlib.Path("kernel_prep/security/selinux/ss/services.c")
+                  patch_services_hide_adbroot(services_file)
+                  export_static_functions(services_file, [
+                      ("void", "context_struct_compute_av", True),
+                      ("void", "security_dump_masked_av", True),
+                      ("int", "string_to_context_struct", True),
+                      ("int", "context_struct_to_string", False),
+                  ])
                   services_handled = True
                   continue
               if fname == "kernel/sys.c":
@@ -487,16 +811,32 @@ jobs:
               kept_blocks.append([fname, block])
 
           if not services_handled:
-              patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+              services_file = pathlib.Path("kernel_prep/security/selinux/ss/services.c")
+              patch_services_hide_adbroot(services_file)
+              export_static_functions(services_file, [
+                  ("void", "context_struct_compute_av", True),
+                  ("void", "security_dump_masked_av", True),
+                  ("int", "string_to_context_struct", True),
+                  ("int", "context_struct_to_string", False),
+              ])
 
-          if not selinuxfs_handled:
-              patch_selinuxfs_hide_shell_su(pathlib.Path("kernel_prep/security/selinux/selinuxfs.c"))
+          # Export required SELinux symbols in hooks.c & selinuxfs.c for BakaSU selinux_hide_auto.c
+          export_static_functions(pathlib.Path("kernel_prep/security/selinux/hooks.c"), [
+              ("int", "inode_doinit_with_dentry", True),
+              ("int", "selinux_inode_setxattr", True),
+              ("int", "selinux_setprocattr", True),
+          ])
+          export_selinuxfs_symbols(pathlib.Path("kernel_prep/security/selinux/selinuxfs.c"))
+
+          # Scrub CONFIG_KSU* / CONFIG_NOMOUNT* from /proc/config.gz at build time (zero runtime risk)
+          patch_kernel_makefile_scrub_config_gz(pathlib.Path("kernel_prep/kernel/Makefile"))
 
           for fname, new_block in new_map.items():
               if (
                   fname not in existing_fnames
                   and fname not in old_map
                   and fname not in hook_files
+                  and fname not in selinux_filter_files
               ):
                   res = subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
@@ -509,7 +849,7 @@ jobs:
                               input=new_block.encode(), check=True
                           )
                           harden_scripts_kallsyms_file(pathlib.Path("kernel_prep/scripts/kallsyms.c"))
-                          print(f"Added and patched new SuSFS file {fname} ({latest_susfs_sha[:7]})")
+                          print(f"Added and hardened new SuSFS file {fname} ({latest_susfs_sha[:7]})")
                       else:
                           print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_susfs_sha[:7]})")
                           kept_blocks.append([fname, new_block])
@@ -521,7 +861,7 @@ jobs:
           rm -rf susfs_latest bakasu_latest
 
           cd kernel_prep
-          # 4. Integrate NoMount on top of the SuSFS-patched fs/Makefile
+          # 4. Integrate NoMount (v2.3.1 stable) on top of the SuSFS-patched fs/Makefile
           curl -LSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh" | bash
           rm -f fs/nomount
           cp -r NoMount/kernel/src fs/nomount
@@ -537,11 +877,199 @@ jobs:
           # END_SUSFS_PRIORITY_UID_FALLBACK
           EOF
 
-          # 6. Hook arch/arm64/Makefile to deduplicate KSU_SUSFS_PRIORITY_UID_FILTER, sync flags & clean driver version
+          # 5a. Copy public cert metadata for private Manager binding if built
+          if [ -f /tmp/mgr_keys/custom_manager_sig.json ]; then
+            cp -v /tmp/mgr_keys/custom_manager_sig.json scripts/custom_manager_sig.json
+          fi
+
+          # 5b. Patch BakaSU (selinux_hide_auto.c + private Manager signature) & silent-by-default SuSFS logging
+          cat << 'EOF' > scripts/patch_bakasu_selinux_hide.py
+          #!/usr/bin/env python3
+          import json
+          import pathlib
+          import re
+          import sys
+
+          srctree = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
+          ksu_dir = srctree / "KernelSU"
+          susfs_c = srctree / "fs" / "susfs.c"
+
+          # 1. Patch BakaSU's native selinux_hide_auto.c (UID >= 10000 guarded adbroot & shell -> su masking)
+          auto_c = ksu_dir / "kernel" / "feature" / "selinux_hide" / "selinux_hide_auto.c"
+          if auto_c.exists():
+              src = auto_c.read_text(encoding="utf-8", errors="replace")
+              changed = False
+
+              m_inc = re.search(r"^#include\s+", src, flags=re.MULTILINE)
+              assert m_inc, f"Could not locate #include block in {auto_c}"
+              extra_incs = "".join(
+                  f"{inc}\n" for inc in ("#include <linux/cred.h>", "#include <linux/preempt.h>")
+                  if inc not in src
+              )
+              if extra_incs:
+                  src = src[:m_inc.start()] + extra_incs + src[m_inc.start():]
+                  changed = True
+
+              if '"adbroot"' not in src:
+                  pat_adb = re.compile(
+                      r"(typdatum\s*=\s*symtab_search\(&pol->p_types,\s*scontextp\);\s*\n"
+                      r"[ \t]*if\s*\(!typdatum\s*\|\|\s*typdatum->attribute)(\))"
+                  )
+                  src, n_adb = pat_adb.subn(
+                      r'\1 || (in_task() && current_uid().val >= 10000 && !strcmp(scontextp, "adbroot"))\2',
+                      src,
+                  )
+                  assert n_adb >= 2, f"Expected >=2 p_types checks in selinux_hide_auto.c, patched {n_adb}"
+                  changed = True
+                  print(f"patch_bakasu_selinux_hide: hid adbroot (UID >= 10000) at {n_adb} site(s)")
+
+              if '":su:"' not in src:
+                  pat_access = re.compile(
+                      r"(?P<indent>[ \t]*)(?P<stmt>length\s*=\s*scnprintf\s*\(\s*buf,\s*SIMPLE_TRANSACTION_LIMIT,\s*\"%x %x %x %x %u %x\",\s*avd\.allowed\b)"
+                  )
+                  src, n_su = pat_access.subn(
+                      r'\g<indent>if (in_task() && current_uid().val >= 10000 && strstr(scon, ":shell:") && strstr(tcon, ":su:"))\n'
+                      r'\g<indent>    avd.allowed = 0;\n'
+                      r'\g<indent>\g<stmt>',
+                      src,
+                      count=1,
+                  )
+                  assert n_su == 1, f"Expected 1 my_write_access scnprintf site in selinux_hide_auto.c, patched {n_su}"
+                  changed = True
+                  print("patch_bakasu_selinux_hide: masked shell -> su transition (UID >= 10000)")
+
+              if changed:
+                  auto_c.write_text(src, encoding="utf-8")
+
+          # 2. Default SuSFS runtime logging to OFF in fs/susfs.c (silences early-boot dmesg while keeping BRENE 10/10)
+          if susfs_c.exists():
+              s_src = susfs_c.read_text(encoding="utf-8", errors="replace")
+              if re.search(r"\bsusfs_is_log_enabled\b[^;=\n]*=\s*true\s*;", s_src):
+                  s_src, n_log = re.subn(
+                      r"(\bsusfs_is_log_enabled\b[^;=\n]*=\s*)true(\s*;)",
+                      r"\1false\2",
+                      s_src,
+                  )
+                  assert n_log >= 1
+                  susfs_c.write_text(s_src, encoding="utf-8")
+                  print("patch_bakasu_selinux_hide: defaulted susfs_is_log_enabled = false in fs/susfs.c")
+
+          # 3. Bind private Manager signing certificate (size + SHA-256) into BakaSU KernelSU/kernel/
+          sig_json = srctree / "scripts" / "custom_manager_sig.json"
+          if sig_json.exists() and (ksu_dir / "kernel").exists():
+              sig = json.loads(sig_json.read_text(encoding="utf-8"))
+              size_hex = sig["size_hex"]
+              sha256 = sig["sha256"].lower()
+              pkg_name = sig["package_name"]
+
+              # Idempotency check across KernelSU/kernel/
+              ksu_k = ksu_dir / "kernel"
+              already_bound = any(
+                  sha256 in f.read_text(encoding="utf-8", errors="replace").lower()
+                  for f in ksu_k.rglob("*")
+                  if f.is_file() and (f.suffix in {".c", ".h"} or f.name in {"Kbuild", "Makefile"})
+              )
+              if not already_bound:
+                  bound_sites = 0
+
+                  # 3a. Patch KSU_EXPECTED_SIZE / KSU_EXPECTED_HASH / KSU_PACKAGE_NAME in Kbuild/Makefile if defined
+                  for mk_name in ("Kbuild", "Makefile"):
+                      mk = ksu_k / mk_name
+                      if not mk.exists():
+                          continue
+                      msrc = mk.read_text(encoding="utf-8", errors="replace")
+                      morig = msrc
+                      msrc, ns = re.subn(
+                          r"^(\s*KSU_EXPECTED_SIZE\s*[:?]?=\s*).*$",
+                          rf"\g<1>{size_hex}",
+                          msrc,
+                          flags=re.MULTILINE,
+                      )
+                      msrc, nh = re.subn(
+                          r"^(\s*KSU_EXPECTED_HASH\s*[:?]?=\s*).*$",
+                          rf"\g<1>{sha256}",
+                          msrc,
+                          flags=re.MULTILINE,
+                      )
+                      msrc, _ = re.subn(
+                          r"^(\s*KSU_PACKAGE_NAME\s*[:?]?=\s*).*$",
+                          rf"\g<1>{pkg_name}",
+                          msrc,
+                          flags=re.MULTILINE,
+                      )
+                      if ns and nh:
+                          bound_sites += 1
+                          print(f"patch_bakasu_selinux_hide: bound KSU_EXPECTED_SIZE/HASH in {mk}")
+                      if msrc != morig:
+                          mk.write_text(msrc, encoding="utf-8")
+
+                  # 3b. Patch BakaSU's manager_sign.h / apk_sign.c (replace public BakaSU 0x377 / d3469712... entry in-place)
+                  sign_files = sorted(
+                      p for p in ksu_k.rglob("*.[ch]")
+                      if p.name in {"manager_sign.h", "apk_sign.c", "apk_sign.h"}
+                  )
+                  for sf in sign_files:
+                      stext = sf.read_text(encoding="utf-8", errors="replace")
+                      sorig = stext
+                      # Macro style (#define EXPECTED_SIZE / EXPECTED_HASH)
+                      stext, n_ms = re.subn(
+                          r"^([ \t]*#define\s+EXPECTED_SIZE\s+)(?:0x[0-9a-fA-F]+|\d+)",
+                          rf"\g<1>{size_hex}",
+                          stext,
+                          flags=re.MULTILINE,
+                      )
+                      stext, n_mh = re.subn(
+                          r'^([ \t]*#define\s+EXPECTED_HASH\s+")[0-9a-fA-F]{64}(")',
+                          rf"\g<1>{sha256}\g<2>",
+                          stext,
+                          flags=re.MULTILINE,
+                      )
+                      if n_ms and n_mh:
+                          bound_sites += 1
+                          print(f"patch_bakasu_selinux_hide: bound EXPECTED_SIZE/HASH macros in {sf}")
+
+                      # Struct array style: replace BakaSU's primary entry (d3469712... or 0x377/887) in-place
+                      entry_bakasu = re.compile(
+                          r"(\{[^{}]*?\b)(?:0x377|887)(\b[^{}]*?\")[0-9a-fA-F]{64}(\"[^{}]*?\})",
+                          flags=re.DOTALL | re.IGNORECASE,
+                      )
+                      stext, n_eb = entry_bakasu.subn(rf"\g<1>{size_hex}\g<2>{sha256}\g<3>", stext, count=1)
+                      if n_eb:
+                          bound_sites += 1
+                          print(f"patch_bakasu_selinux_hide: replaced public BakaSU 0x377 cert entry in {sf}")
+                      elif sf.name == "manager_sign.h" and bound_sites == 0:
+                          entry_any = re.compile(
+                              r"(\{[^{}]*?\b)(?:0x[0-9a-fA-F]+|\d+)(\b[^{}]*?\")[0-9a-fA-F]{64}(\"[^{}]*?\})",
+                              flags=re.DOTALL,
+                          )
+                          stext, n_ea = entry_any.subn(rf"\g<1>{size_hex}\g<2>{sha256}\g<3>", stext, count=1)
+                          if n_ea:
+                              bound_sites += 1
+                              print(f"patch_bakasu_selinux_hide: bound primary cert entry in {sf}")
+
+                      if stext != sorig:
+                          sf.write_text(stext, encoding="utf-8")
+
+                  assert bound_sites >= 1, (
+                      f"Failed to bind private Manager signature ({size_hex}/{sha256}) into {ksu_k}! "
+                      f"Files scanned: {[str(p) for p in sign_files]}"
+                  )
+          EOF
+          chmod +x scripts/patch_bakasu_selinux_hide.py
+
+          # 6. Hook arch/arm64/Makefile to force stock AOSP build identity, deduplicate Kconfig,
+          #    sync SuSFS flags, clean driver version & run fail-fast BakaSU/SuSFS patches
           cat << 'EOF' >> arch/arm64/Makefile
 
-          # Sync BakaSU with SuSFS Priority UID Filter & clean driver version string
+          # Force stock AOSP build identity in /proc/version regardless of CI wrapper overrides
+          override export KBUILD_BUILD_USER := build-user
+          override export KBUILD_BUILD_HOST := build-host
+
+          # Sync BakaSU (selinux_hide_auto.c + private Manager cert + Priority UID Filter) & silent SuSFS log default
           _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
+            if [ -f "$(srctree)/scripts/patch_bakasu_selinux_hide.py" ]; then \
+              python3 "$(srctree)/scripts/patch_bakasu_selinux_hide.py" "$(srctree)" >&2 || echo "PATCH_BAKASU_FAILED"; \
+            fi; \
             if grep -q "BEGIN_SUSFS_PRIORITY_UID_FALLBACK" "$(srctree)/fs/nomount/Kconfig" 2>/dev/null && \
                grep -rq "config KSU_SUSFS_PRIORITY_UID_FILTER" "$(srctree)/KernelSU" 2>/dev/null; then \
               sed -i '/# BEGIN_SUSFS_PRIORITY_UID_FALLBACK/,/# END_SUSFS_PRIORITY_UID_FALLBACK/d' "$(srctree)/fs/nomount/Kconfig" 2>/dev/null || true; \
@@ -561,11 +1089,14 @@ jobs:
               fi; \
             done; \
           fi)
+          ifneq ($(findstring PATCH_BAKASU_FAILED,$(_SYNC_BAKASU_V24)),)
+          $(error patch_bakasu_selinux_hide.py failed; aborting build early)
+          endif
           EOF
 
           echo "ccflags-y += -Wno-error" >> fs/nomount/Makefile
 
-          # 7. Append NoMount and active SuSFS 2.4 flags (keep GKI IKCONFIG/IKCONFIG_PROC intact for Android VINTF boot)
+          # 7. Append NoMount and active SuSFS 2.4 flags (keep IKCONFIG/IKCONFIG_PROC for VINTF; scrubbed at build time)
           cat << 'EOF' >> arch/arm64/configs/gki_defconfig
           CONFIG_KSU=y
           # CONFIG_KSU_DEBUG is not set
@@ -583,9 +1114,10 @@ jobs:
           CONFIG_NOMOUNT=y
           EOF
 
-          # 8. Remove any stray patch backup files, stage ONLY the new/combined files, and verify 0 duplicates
+          # 8. Remove stray patch backups, stage ONLY new/combined files, and verify 0 duplicates
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
-          git add fs scripts/kallsyms.c security/selinux/selinuxfs.c security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          git add fs kernel/Makefile scripts/kallsyms.c scripts/patch_bakasu_selinux_hide.py security/selinux/hooks.c security/selinux/selinuxfs.c security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          [ -f scripts/custom_manager_sig.json ] && git add scripts/custom_manager_sig.json
           echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
           git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
           cd ..
@@ -599,9 +1131,15 @@ jobs:
           dups = [x for x in set(files) if files.count(x) > 1]
           print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
           assert not dups, f"Duplicate files in patch: {dups}"
-          assert '"adbroot"' in patch_text, "Missing adbroot hiding hunk in mi17_sm8850.patch"
-          assert '":su:"' in patch_text, "Missing shell -> su masking hunk in mi17_sm8850.patch"
-          print("Confirmed static C adbroot & shell -> su masking hunks present with kCFI-safe compile-time selinux_hide")
+          assert "filechk_clean_config" in patch_text, "Missing kernel/Makefile /proc/config.gz scrub hunk!"
+          selinux_offending = []
+          for part in re.split(r"(?=^--- (?:a/|/dev/null))", patch_text, flags=re.MULTILINE):
+              m = re.match(r"^--- a/([^\t\r\n]+)", part) or re.search(r"^\+\+\+ b/([^\t\r\n]+)", part, flags=re.MULTILINE)
+              fname = m.group(1).strip() if m else ""
+              if fname.startswith("security/selinux/") and re.search(r"ksu_selinux_hide_running|handle_selinux_", part):
+                  selinux_offending.append(fname)
+          assert not selinux_offending, f"SuSFS selinux_hide hooks still present in security/selinux/: {selinux_offending}"
+          print("Confirmed SuSFS selinux_hide hooks stripped from security/selinux/; BakaSU will compile native selinux_hide_auto.c")
           PYEOF
 
       - name: Configure Git auth for fork
@@ -631,8 +1169,9 @@ jobs:
             echo "No kokuban build log found under $GITHUB_WORKSPACE/kokuban-work/logs"
           fi
 
-      - name: Collect Kernel ZIP, Verify Hardening & Symbols, and Fetch Matching BakaSU Manager APK
+      - name: Collect Kernel ZIP, Verify All Hardening & Symbols, and Finalize Manager APK
         run: |
+          set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/artifact_out"
           KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" | head -n 1)
           if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
@@ -643,67 +1182,106 @@ jobs:
             KSU_VER="latest"
           fi
 
-          # Verify compile-time SuSFS selinux_hide hooks were retained (kCFI-safe selinux_hide_susfs.c)
+          # 1. Verify native BakaSU selinux_hide_auto.c active (no ksu_selinux_hide_running in hooks.c)
           HOOKS_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/security/selinux/hooks.c" | head -n 1)
           if [ -n "$HOOKS_C" ]; then
             if grep -q "ksu_selinux_hide_running" "$HOOKS_C"; then
-              echo "Verified hooks.c retains compile-time SuSFS selinux_hide hooks (kCFI-safe selinux_hide_susfs.c)"
-            else
-              echo "Note: ksu_selinux_hide_running not found in $HOOKS_C (check compiled selinux_hide mode)"
-            fi
-          fi
-
-          # Verify static C UID-guarded adbroot & shell -> su masking in services.c and selinuxfs.c
-          SERVICES_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/security/selinux/ss/services.c" | head -n 1)
-          if [ -n "$SERVICES_C" ]; then
-            if grep -q '"adbroot"' "$SERVICES_C" && grep -q 'current_uid().val >= 10000' "$SERVICES_C"; then
-              echo "Verified services.c hides adbroot for app UIDs (>= 10000)"
-            else
-              echo "ERROR: services.c missing UID-guarded adbroot hiding!"
+              echo "ERROR: ksu_selinux_hide_running still found in $HOOKS_C!"
               exit 1
             fi
+            echo "Verified hooks.c has no ksu_selinux_hide_running -> BakaSU compiled native selinux_hide_auto.c"
           fi
 
-          SELINUXFS_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/security/selinux/selinuxfs.c" | head -n 1)
-          if [ -n "$SELINUXFS_C" ]; then
-            if grep -q '":su:"' "$SELINUXFS_C" && grep -q 'current_uid().val >= 10000' "$SELINUXFS_C"; then
-              echo "Verified selinuxfs.c masks shell -> su for app UIDs (>= 10000)"
-            else
-              echo "ERROR: selinuxfs.c missing UID-guarded shell -> su masking!"
-              exit 1
-            fi
-          fi
-
-          # Verify runtime kernel/kallsyms.c hides nomount and scripts/kallsyms.c remains on safe prefix matching
-          KERN_KSYM=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/kernel/kallsyms.c" | head -n 1)
-          if [ -n "$KERN_KSYM" ] && grep -q '"nomount"' "$KERN_KSYM"; then
-            echo "Verified runtime kernel/kallsyms.c hides nomount symbols"
-          fi
+          # 2. Verify collision-free compile-time scripts/kallsyms.c hardening
           SCRIPTS_KSYM=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/scripts/kallsyms.c" | head -n 1)
           if [ -n "$SCRIPTS_KSYM" ] && grep -q "ksu_susfs_prefixes" "$SCRIPTS_KSYM"; then
-            if grep -q "strstr(" "$SCRIPTS_KSYM"; then
-              echo "WARNING: scripts/kallsyms.c uses strstr() (prefix matching recommended for kallsyms lookups)"
+            if grep -q 'strstr(name, "nomount")' "$SCRIPTS_KSYM" && grep -q 'strstr(name, "ksu_")' "$SCRIPTS_KSYM"; then
+              echo "Verified scripts/kallsyms.c hardened with collision-free substring filter (susfs / ksu_ / nomount)"
             else
-              echo "Verified scripts/kallsyms.c uses safe prefix matching for ksu_susfs_prefixes"
+              echo "ERROR: scripts/kallsyms.c missing collision-free substring hardening!"
+              exit 1
             fi
           fi
 
-          # Verify compiled UTS_RELEASE keeps GKI vermagic suffix for vendor_boot .ko modules
-          UTS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/utsrelease.h" | head -n 1)
-          if [ -n "$UTS_H" ]; then
-            UTS_STR=$(grep -oP 'UTS_RELEASE\s+"\K[^"]+' "$UTS_H" | head -n 1 || true)
-            echo "Compiled UTS_RELEASE: $UTS_STR"
+          # 3. Verify UID-guarded adbroot & shell -> su masking in selinux_hide_auto.c
+          AUTO_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c" | head -n 1)
+          if [ -n "$AUTO_C" ]; then
+            if grep -q '"adbroot"' "$AUTO_C" && grep -q '":su:"' "$AUTO_C" && grep -q 'current_uid().val >= 10000' "$AUTO_C"; then
+              echo "Verified BakaSU selinux_hide_auto.c patched with UID-guarded adbroot and shell -> su masking"
+            else
+              echo "ERROR: BakaSU selinux_hide_auto.c missing UID-guarded adbroot or shell -> su patch!"
+              exit 1
+            fi
           fi
 
-          # Dynamically read compiled SuSFS version from include/linux/susfs.h
-          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" | head -n 1)
-          if [ -n "$SUSFS_H" ]; then
-            SUSFS_VER=$(grep -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" | head -n 1 || true)
+          # 4. Verify SuSFS logging defaults to OFF in fs/susfs.c (early-boot stealth + BRENE 10/10)
+          SUSFS_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/fs/susfs.c" | head -n 1)
+          if [ -n "$SUSFS_C" ]; then
+            if grep -Eq 'susfs_is_log_enabled[^;=\n]*=\s*false\s*;' "$SUSFS_C"; then
+              echo "Verified fs/susfs.c defaults susfs_is_log_enabled = false (silent early boot + BRENE 10/10)"
+            else
+              echo "ERROR: fs/susfs.c did not default susfs_is_log_enabled to false!"
+              exit 1
+            fi
           fi
+
+          # 5. Verify Private Manager certificate SHA-256 was bound into compiled KernelSU/kernel/
+          if [ "$BUILD_PRIVATE_MANAGER" = "true" ] && [ -f /tmp/mgr_keys/custom_manager_sig.json ]; then
+            MGR_HASH=$(jq -r '.sha256' /tmp/mgr_keys/custom_manager_sig.json)
+            if grep -rqi "$MGR_HASH" "$KSU_DIR/kernel"; then
+              echo "Verified private Manager certificate ($MGR_HASH) bound into KernelSU/kernel/"
+            else
+              echo "ERROR: Private Manager certificate ($MGR_HASH) NOT found in compiled KernelSU/kernel/!"
+              exit 1
+            fi
+          fi
+
+          # 6. Verify /proc/config.gz (kernel/config_data.gz) is valid for VINTF and has ZERO KSU/NOMOUNT leaks
+          CFG_GZ=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/kernel/config_data.gz" | head -n 1)
+          if [ -n "$CFG_GZ" ]; then
+            if zcat "$CFG_GZ" | grep -Eq 'CONFIG_(KSU|NOMOUNT)'; then
+              echo "ERROR: CONFIG_KSU or CONFIG_NOMOUNT leaked into kernel/config_data.gz!"
+              exit 1
+            fi
+            if ! zcat "$CFG_GZ" | grep -q '^CONFIG_ARM64=y$'; then
+              echo "ERROR: kernel/config_data.gz appears empty or corrupt (missing CONFIG_ARM64=y)!"
+              exit 1
+            fi
+            echo "Verified kernel/config_data.gz is VINTF-valid with ZERO CONFIG_KSU/CONFIG_NOMOUNT entries"
+          fi
+
+          # 7. Verify exact unsuffixed SELinux symbols in System.map (fail fast if Clang/LTO inlined or suffixed them)
+          SYS_MAP=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name "System.map" | head -n 1)
+          if [ -n "$SYS_MAP" ]; then
+            echo "=== SELinux symbols for selinux_hide_auto.c in System.map ==="
+            grep -E ' (context_struct_compute_av|security_dump_masked_av|string_to_context_struct|inode_doinit_with_dentry|selinux_setprocattr|selinux_inode_setxattr|write_op|sel_handle_status_ops)(\.|$)' "$SYS_MAP" || true
+            for sym in context_struct_compute_av security_dump_masked_av string_to_context_struct inode_doinit_with_dentry selinux_setprocattr selinux_inode_setxattr; do
+              if ! grep -Eq " [tT] ${sym}$" "$SYS_MAP"; then
+                echo "ERROR: Exact unsuffixed function symbol '${sym}' missing from System.map!"
+                exit 1
+              fi
+            done
+            for sym in write_op sel_handle_status_ops; do
+              if ! grep -Eq " [rRdD] ${sym}$" "$SYS_MAP"; then
+                echo "ERROR: Exact unsuffixed data symbol '${sym}' missing from System.map!"
+                exit 1
+              fi
+            done
+            echo "Verified all exact unsuffixed SELinux symbols in System.map"
+          else
+            echo "Warning: System.map not found under kokuban-work; skipped symbol verification"
+          fi
+
+          # 8. Verify compiled UTS_RELEASE, SuSFS version, stock AOSP build identity & zero BBG
+          UTS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/utsrelease.h" | head -n 1)
+          [ -n "$UTS_H" ] && echo "Compiled UTS_RELEASE: $(grep -oP 'UTS_RELEASE\s+"\K[^"]+' "$UTS_H" | head -n 1 || true)"
+
+          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" | head -n 1)
+          SUSFS_VER=""
+          [ -n "$SUSFS_H" ] && SUSFS_VER=$(grep -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" | head -n 1 || true)
           SUSFS_VER=${SUSFS_VER:-latest}
           echo "Compiled with SuSFS version: $SUSFS_VER"
 
-          # Verify compiled .config flags and guarantee zero BBG presence (keeps efisp writable)
           BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" | head -n 1)
           if [ -n "$BUILD_CFG" ]; then
             echo "=== Compiled KSU / SuSFS / NoMount / Hardening flags ==="
@@ -715,7 +1293,18 @@ jobs:
             echo "Verified Baseband-Guard is completely absent from .config"
           fi
 
-          # Audit SuSFS Kconfig & CMD_SUSFS_* ioctl parity against compiled source (informational)
+          COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
+          if [ -n "$COMPILE_H" ]; then
+            echo "=== Compiled kernel build identity ==="
+            grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
+            if ! grep -q 'LINUX_COMPILE_BY "build-user"' "$COMPILE_H" || ! grep -q 'LINUX_COMPILE_HOST "build-host"' "$COMPILE_H"; then
+              echo "ERROR: Kernel build identity was overwritten instead of build-user@build-host!"
+              exit 1
+            fi
+            echo "Verified stock AOSP build identity: build-user@build-host"
+          fi
+
+          # 9. Audit SuSFS Kconfig & CMD_SUSFS_* ioctl parity against compiled source (informational)
           if [ -n "$BUILD_CFG" ] && [ -n "$SUSFS_H" ]; then
             KERNEL_ROOT=$(dirname "$(dirname "$(dirname "$SUSFS_H")")")
             if [ -f "$KERNEL_ROOT/fs/susfs.c" ]; then
@@ -753,29 +1342,20 @@ jobs:
             fi
           fi
 
-          COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" | head -n 1)
-          if [ -n "$COMPILE_H" ]; then
-            echo "=== Compiled kernel build identity ==="
-            grep -E 'LINUX_COMPILE_(BY|HOST)' "$COMPILE_H" || true
-          fi
-
-          # 1. Copy compiled AnyKernel3 ZIP with BakaSU and SuSFS version tags in the filename
+          # 10. Copy compiled AnyKernel3 ZIP
+          MGR_TAG="PublicMgr"
+          [ "$BUILD_PRIVATE_MANAGER" = "true" ] && MGR_TAG="PrivateMgr"
           find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" \
-            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-NoMount.zip" \;
+            -exec cp -v {} "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${MGR_TAG}-NoMount.zip" \;
 
-          # 2. Fetch the matching arm64-v8a BakaSU Manager APK from nightly.link (with GitHub Releases fallback)
-          mkdir -p /tmp/bakasu_apk
-          if curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" -o /tmp/bakasu_apk/Manager-release.zip; then
-            unzip -o /tmp/bakasu_apk/Manager-release.zip -d /tmp/bakasu_apk/
-            APK_FILE=$(find /tmp/bakasu_apk -type f \( -iname "*arm64*" -o -iname "*aarch64*" \) -name "*.apk" | head -n 1)
-            [ -z "$APK_FILE" ] && APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" | head -n 1)
-            if [ -n "$APK_FILE" ]; then
-              cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
-            fi
-          else
-            APK_URL=$(curl -s https://api.github.com/repos/Baka-SU/BakaSU/releases | jq -r '.[0].assets[] | select((.name | endswith(".apk")) and (.name | test("arm64|aarch64"; "i"))) | .browser_download_url' | head -n 1)
-            if [ -n "$APK_URL" ] && [ "$APK_URL" != "null" ]; then
-              curl -LSs "$APK_URL" -o "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
+          # 11. Fetch public arm64-v8a BakaSU Manager APK ONLY if build_private_manager=false
+          if [ "$BUILD_PRIVATE_MANAGER" != "true" ]; then
+            mkdir -p /tmp/bakasu_apk
+            if curl -fLSs "https://nightly.link/Baka-SU/BakaSU/workflows/build-manager/main/Manager-release.zip" -o /tmp/bakasu_apk/Manager-release.zip; then
+              unzip -o /tmp/bakasu_apk/Manager-release.zip -d /tmp/bakasu_apk/
+              APK_FILE=$(find /tmp/bakasu_apk -type f \( -iname "*arm64*" -o -iname "*aarch64*" \) -name "*.apk" | head -n 1)
+              [ -z "$APK_FILE" ] && APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" | head -n 1)
+              [ -n "$APK_FILE" ] && cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
             fi
           fi
 
