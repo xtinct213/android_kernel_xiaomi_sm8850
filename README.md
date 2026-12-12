@@ -35,11 +35,6 @@ Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
 - `BakaSU-Private-*-arm64-v8a.apk` — Matching **SysHelper** Manager APK
 - `NoMount-v2.3.1-*.zip` — Matching **NoMount** companion module archive
 
-## About `SysHelper` & Manager Notice
-
-* **Why BakaSU appears as `SysHelper`:** The Manager APK is packaged under a generic system-utility name (`SysHelper` / `io.xtinct.syshelper`) so it blends in with standard system components and avoids basic package-name detection.
-* **"Unofficial" / Official Build Notice:** Any unofficial-build warning displayed inside the Manager UI is purely aesthetic—it appears because the APK is compiled with a custom package name and signature matched to this kernel, and does not affect root or module functionality.
-
 ---
 
 ## Bundle Contents & Installation
