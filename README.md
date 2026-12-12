@@ -1,45 +1,54 @@
 # XtinctionKernel — Xiaomi 17 Pro Max (SM8850)
 
-Custom Linux **6.12.69** (Android 16 GKI) kernel fork for the **Xiaomi 17 Pro Max (`popsicle` / `sm8850`)**, built with kernel-level root integration, mount isolation, and anti-detection hardening.
+Custom Linux **6.12.69** (Android 16 GKI) kernel fork for the **Xiaomi 17 Pro Max (`popsicle` / `sm8850`)**, built automatically via GitHub Actions with kernel-level root integration, mountless VFS redirection, and anti-detection hardening.
 
 ## Build Specifications
 
 | Parameter | Value |
 | :--- | :--- |
-| **Kernel Branding** | `XtinctionKernel` (`XtinctionKernel@bakasu`) |
+| **Kernel Branding** | `XtinctionKernel-BakaSU` |
+| **Build Identity** | `build-user@build-host` (Stock AOSP GKI) |
 | **Base Kernel** | Linux `6.12.69` (Android 16 GKI) |
 | **Target Device** | Xiaomi 17 Pro Max (`popsicle` / `sm8850`) |
 | **CI Workflow** | `.github/workflows/build-nomount-brene.yml` |
 
 ## Integrated Patches & Features
 
-* **BakaSU Root Integration:** Built-in BakaSU support with verified manual kernel hooks and a version-matched BakaSU Manager bundled into the release package.
-* **SuSFS v2.4.0:** Integrated SuSFS v2.4.0 root-hiding framework, including `PRIORITY_UID_FILTER` hunks merged into `kernel/sys.c` to prevent UID and process enumeration leaks.
-* **NoMount (BRENE Stack):** Replaces Hybrid Mount with **NoMount** to minimize mount-table exposure and pair cleanly with BRENE / BreZygisk setups.
-* **SELinux `adbroot` Hiding:** Dynamically patches `security/selinux/ss/services.c` during compilation to conceal `adbroot` SELinux context traces.
-* ~~**Baseband-Guard (BBG):** Enforces write protection on critical modem and baseband partitions.~~ (No longer added since I am using gbl-canoe exploit for integrity)
-* **Clean Release Versioning:** Strips `-dirty` localversion suffixes during CI builds for clean kernel version reporting.
+- **BakaSU Root Integration (`main`):** Tracks the latest upstream [BakaSU](https://github.com/Baka-SU/BakaSU) using its native `selinux_hide_auto.c` implementation, bundled with a version-matched **SysHelper** Manager APK.
+- **SuSFS v2.4.0 (`gki-android16-6.12`):** Integrates the latest [susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu) patches (`SUS_PATH`, `SUS_MOUNT`, `SUS_KSTAT`, `SPOOF_UNAME`, `HIDE_KSU_SUSFS_SYMBOLS`, `SPOOF_CMDLINE_OR_BOOTCONFIG`, `OPEN_REDIRECT`, `SUS_MAP`, and `PRIORITY_UID_FILTER`), with runtime logging defaulted off at boot (`DEFINE_STATIC_KEY_FALSE`) to keep early `dmesg` clean.
+- **Built-In NoMount (`CONFIG_NOMOUNT=y`):** Compiles [NoMount](https://github.com/maxsteeel/nomount) directly into the kernel to eliminate mount-table exposure, paired with its matching companion module `.zip` in the release bundle.
+- **Hardening & Stealth:**
+  - **SELinux App-UID Masking:** Conceals ROM-baked `adbroot` contexts and masks `shell -> su` transitions for app UIDs (`>= 10000`).
+  - **Symbol & Config Scrubbing:** Filters `susfs`, `ksu_`, and `nomount` symbols at both compile time and runtime, and scrubs `CONFIG_KSU*` / `CONFIG_NOMOUNT*` entries from `/proc/config.gz` while keeping it VINTF-valid.
+  - **Clean Release Versioning:** Strips `-dirty` localversion suffixes during CI builds for clean kernel version reporting.
+- ~~**Baseband-Guard (BBG):** Enforces write protection on critical modem and baseband partitions.~~ *(Disabled to keep `efisp` writable for the `gbl-canoe` exploit)*
 
-## Automated Build Workflow
+## About `SysHelper` & Manager Notice
 
-Compilation and packaging are automated via GitHub Actions in **`.github/workflows/build-nomount-brene.yml`**, which handles:
-1. Applying dynamic source patches (`kernel/sys.c`, `security/selinux/ss/services.c`, SuSFS v2.4.0, NoMount, ~~and BBG~~).
-2. Compiling the kernel with clean `XtinctionKernel@bakasu` localversion branding.
-3. Packaging flashable AnyKernel3 artifacts alongside the matching BakaSU Manager.
+- **Why BakaSU appears as `SysHelper`:** The Manager APK is packaged under a generic system-utility name (`SysHelper` / `io.xtinct.syshelper`) so it blends in with standard system components and avoids basic package-name detection.
+- **"Unofficial" / Official Build Notice:** Any unofficial-build warning displayed inside the Manager UI is purely aesthetic—it appears because the APK uses a custom package name matched to this kernel, and does not affect root or module functionality.
 
-## Installation
+## Bundle Contents & Installation
 
-1. Back up your current `boot`, `init_boot`, and `dtbo` partitions in recovery.
-2. Flash the compiled **AnyKernel3** `.zip` in TWRP (or your preferred kernel flasher).
-3. Install the bundled **BakaSU Manager** APK if not already installed, then reboot.
+Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
+- `XtinctionKernel-BakaSU-*-NoMount-*.zip` — Flashable **AnyKernel3** kernel archive
+- `BakaSU-Private-*-arm64-v8a.apk` — Matching **SysHelper** Manager APK
+- `NoMount-v2.3.1-*.zip` — Matching **NoMount** companion module archive
+
+### Flashing Steps
+
+1. Back up your current `boot`, `init_boot`, and `dtbo` partitions in recovery (OrangeFox/TWRP).
+2. Extract the bundle and install **`BakaSU-Private-*-arm64-v8a.apk`** (**SysHelper**). *(If upgrading from the public BakaSU Manager, keep the old Manager installed until after the new kernel boots.)*
+3. Flash **`XtinctionKernel-BakaSU-*.zip`** in recovery or your preferred AnyKernel3 flasher, then reboot.
+4. Open **SysHelper → Modules → Install from storage**, flash the bundled **`NoMount-v2.3.1-*.zip`**, and reboot. *(If upgrading from the public Manager, uninstall the old Manager app afterward and reboot once.)*
 
 > **Disclaimer:** Flashing custom kernels carries inherent risk. Always keep a full backup of your stock partitions before flashing.
 
 ## Credits & License
 
-* Upstream SM8850 / GKI source: [YuzakiKokuban/android_kernel_xiaomi_sm8850](https://github.com/YuzakiKokuban/android_kernel_xiaomi_sm8850) & [cctv18/android_gki_kernel_common](https://github.com/cctv18/android_gki_kernel_common)
-* Root, Hiding & Security Components: BakaSU, SuSFS (`simonpunk/susfs4ksu`), NoMount, and Baseband-Guard
-* Distributed under the **GNU General Public License v2.0** (see `COPYING`)
+- Upstream SM8850 / GKI source: [YuzakiKokuban/android_kernel_xiaomi_sm8850](https://github.com/YuzakiKokuban/android_kernel_xiaomi_sm8850) & [cctv18/android_gki_kernel_common](https://github.com/cctv18/android_gki_kernel_common)
+- CI Orchestration & Components: [Kokuban_Kernel_CI_Center](https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center), [BakaSU](https://github.com/Baka-SU/BakaSU), [SuSFS](https://gitlab.com/simonpunk/susfs4ksu), and [NoMount](https://github.com/maxsteeel/nomount)
+- Distributed under the **GNU General Public License v2.0** (see `COPYING`)
 
 ---
 
