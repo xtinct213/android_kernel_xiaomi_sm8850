@@ -1,4 +1,4 @@
-name: Build SM8850 (Latest BakaSU + Latest SuSFS + Private Manager + BRENE + NoMount)
+name: Build SM8850 (Latest BakaSU + Latest SuSFS + Private Manager + BRENE + NoMount Dev)
 
 on:
   workflow_dispatch:
@@ -18,6 +18,11 @@ on:
         required: false
         default: "SysHelper"
         type: string
+      use_nomount_dev:
+        description: "Build NoMount from latest dev branch and bundle matching dev CI module ZIP (false = stable release)"
+        required: false
+        default: true
+        type: boolean
 
 env:
   FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
@@ -26,6 +31,7 @@ env:
   BUILD_PRIVATE_MANAGER: ${{ inputs.build_private_manager == false && 'false' || 'true' }}
   APP_PKG: ${{ inputs.manager_package_name || 'io.xtinct.syshelper' }}
   APP_LABEL: ${{ inputs.manager_app_name || 'SysHelper' }}
+  USE_NOMOUNT_DEV: ${{ inputs.use_nomount_dev == false && 'false' || 'true' }}
 
 jobs:
   build-kernel:
@@ -205,19 +211,32 @@ jobs:
               print(f"Patched app_name in strings.xml -> {app_name}")
           PYEOF
 
-          # 6. Accept Android SDK licenses and compile release APK via Gradle
+          # 6. Accept Android SDK licenses and compile release APK via Gradle (IPv4 + retry on transient Maven/CDN blips)
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export GRADLE_OPTS="${GRADLE_OPTS:-} -Djava.net.preferIPv4Stack=true"
           SDKMGR=$(find "$ANDROID_HOME" -maxdepth 4 -type f -name "sdkmanager" -print -quit 2>/dev/null || true)
           if [ -n "$SDKMGR" ] && [ -x "$SDKMGR" ]; then
-            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            (yes || true) | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           fi
           cd bakasu_app/manager
           chmod +x ./gradlew
-          KSU_PACKAGE_NAME="$APP_PKG" KSU_NAME="$APP_LABEL" \
-            ./gradlew :app:assembleRelease --no-daemon \
-            -PKSU_PACKAGE_NAME="$APP_PKG" \
-            -PKSU_NAME="$APP_LABEL"
+          for attempt in 1 2 3; do
+            EXTRA_ARGS=""
+            [ "$attempt" -gt 1 ] && EXTRA_ARGS="--refresh-dependencies --stacktrace"
+            if KSU_PACKAGE_NAME="$APP_PKG" KSU_NAME="$APP_LABEL" \
+              ./gradlew :app:assembleRelease --no-daemon $EXTRA_ARGS \
+              -PKSU_PACKAGE_NAME="$APP_PKG" \
+              -PKSU_NAME="$APP_LABEL"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "ERROR: Gradle build failed after 3 attempts"
+              exit 1
+            fi
+            echo "Gradle attempt $attempt failed (transient Maven/network error); retrying in 15s..."
+            sleep 15
+          done
           cd "$GITHUB_WORKSPACE"
 
           # 7. Select arm64-v8a (or universal) release APK, zipalign, and sign with APK Signature Scheme v2/v3
@@ -257,6 +276,131 @@ jobs:
 
           # 8. Immediately scrub private keystore & manager source from disk (keep only public cert JSON)
           rm -rf /tmp/priv_keys/signing.jks /tmp/priv_keys/signing.der /tmp/priv_keys/aligned.apk /tmp/ksud_dl bakasu_app
+
+      - name: Fetch Matching NoMount Module ZIP (Latest Dev CI or Stable Release)
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifact_out" /tmp/nomount_dl
+          python3 - << 'PYEOF'
+          import json, os, pathlib, re, shutil, urllib.parse, urllib.request, zipfile
+
+          use_dev = os.environ.get("USE_NOMOUNT_DEV", "true").lower() == "true"
+          out_dir = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "artifact_out"
+          dl_dir = pathlib.Path("/tmp/nomount_dl")
+          ua = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) GitHubActions/1.0"}
+
+          def fetch_bytes(url, timeout=30):
+              req = urllib.request.Request(url, headers=ua)
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  return resp.read()
+
+          def download_file(url, dest, timeout=120):
+              req = urllib.request.Request(url, headers=ua)
+              with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
+                  shutil.copyfileobj(resp, f)
+
+          dl_url = None
+          artifact_name = None
+          nm_sha = ""
+          nm_tag = ""
+
+          if use_dev:
+              # Primary: parse nightly.link index for maxsteeel/nomount build.yml on dev (no API rate limit)
+              nl_index = "https://nightly.link/maxsteeel/nomount/workflows/build/dev"
+              try:
+                  html = fetch_bytes(nl_index).decode("utf-8", errors="replace")
+                  matches = re.findall(r'(?:https://nightly\.link)?/maxsteeel/nomount/workflows/build/dev/(NoMount-[^"\'<>\s]+\.zip)', html)
+                  if not matches:
+                      matches = re.findall(r'href=["\']([^"\']*NoMount-[^"\']*\.zip)["\']', html)
+                  if matches:
+                      hit = matches[0]
+                      if hit.startswith("http"):
+                          dl_url = hit
+                          artifact_name = pathlib.Path(urllib.parse.urlparse(hit).path).name
+                      elif hit.startswith("/"):
+                          dl_url = "https://nightly.link" + hit
+                          artifact_name = pathlib.Path(hit).name
+                      else:
+                          artifact_name = hit
+                          dl_url = f"{nl_index}/{hit}"
+                      m_sha = re.search(r"-dev-([0-9a-f]{7,40})(?:[-.]|$)", artifact_name, re.IGNORECASE)
+                      if m_sha:
+                          nm_sha = m_sha.group(1).lower()
+                      print(f"Resolved latest NoMount dev CI artifact via nightly.link: {artifact_name}")
+              except Exception as e:
+                  print(f"Warning: nightly.link index fetch failed ({e}); trying GitHub Actions API fallback")
+
+              # Fallback: unauthenticated GitHub Actions API for latest successful dev run
+              if not dl_url:
+                  runs_data = json.loads(
+                      fetch_bytes("https://api.github.com/repos/maxsteeel/nomount/actions/workflows/build.yml/runs?branch=dev&status=success&per_page=5").decode("utf-8")
+                  )
+                  for run in runs_data.get("workflow_runs", []):
+                      arts_data = json.loads(fetch_bytes(run["artifacts_url"]).decode("utf-8"))
+                      for art in arts_data.get("artifacts", []):
+                          if not art.get("expired") and art["name"].startswith("NoMount-"):
+                              artifact_name = art["name"] + ".zip"
+                              dl_url = f"https://nightly.link/maxsteeel/nomount/actions/artifacts/{art['id']}.zip"
+                              nm_sha = run["head_sha"][:7].lower()
+                              print(f"Resolved latest NoMount dev CI artifact via Actions API: {artifact_name} (commit {nm_sha})")
+                              break
+                      if dl_url:
+                          break
+
+              assert dl_url, "ERROR: Could not resolve latest NoMount dev CI module artifact!"
+              nm_tag = f"dev-{nm_sha}" if nm_sha else "dev"
+          else:
+              rel = json.loads(fetch_bytes("https://api.github.com/repos/maxsteeel/nomount/releases/latest").decode("utf-8"))
+              nm_tag = rel.get("tag_name", "stable")
+              for asset in rel.get("assets", []):
+                  if asset["name"].startswith("NoMount-") and asset["name"].endswith(".zip"):
+                      dl_url = asset["browser_download_url"]
+                      artifact_name = asset["name"]
+                      break
+              assert dl_url, f"ERROR: Could not find NoMount-*.zip asset in release {nm_tag}!"
+              print(f"Resolved latest NoMount stable release asset: {artifact_name} ({nm_tag})")
+
+          raw_zip = dl_dir / "downloaded.zip"
+          print(f"Downloading {dl_url} ...")
+          download_file(dl_url, raw_zip)
+
+          # Unwrap outer GitHub Actions artifact ZIP if needed; verify module.prop is at root of final flashable ZIP
+          final_zip = None
+          with zipfile.ZipFile(raw_zip, "r") as zf:
+              names = zf.namelist()
+              if "module.prop" in names:
+                  final_zip = out_dir / artifact_name
+                  shutil.copy2(raw_zip, final_zip)
+              else:
+                  inner_zips = [n for n in names if n.lower().endswith(".zip")]
+                  assert inner_zips, f"ERROR: Downloaded archive has neither module.prop nor an inner .zip! Entries: {names[:20]}"
+                  inner_name = inner_zips[0]
+                  final_zip = out_dir / pathlib.Path(inner_name).name
+                  with zf.open(inner_name) as src_f, open(final_zip, "wb") as dst_f:
+                      shutil.copyfileobj(src_f, dst_f)
+                  print(f"Unwrapped inner flashable module ZIP from nightly.link container -> {final_zip.name}")
+
+          with zipfile.ZipFile(final_zip, "r") as fz:
+              fnames = fz.namelist()
+              assert "module.prop" in fnames, f"ERROR: Final NoMount ZIP {final_zip.name} missing module.prop!"
+              mprop = fz.read("module.prop").decode("utf-8", errors="replace").strip()
+              print("=== Bundled NoMount module.prop ===")
+              print(mprop)
+              if use_dev and not nm_sha:
+                  m_sha = re.search(r"([0-9a-f]{7,40})", final_zip.name + "\n" + mprop)
+                  if m_sha:
+                      nm_sha = m_sha.group(1).lower()
+                      nm_tag = f"dev-{nm_sha[:7]}"
+
+          meta = {
+              "channel": "dev" if use_dev else "stable",
+              "sha": nm_sha,
+              "tag": nm_tag,
+              "zip_name": final_zip.name,
+          }
+          (dl_dir / "nomount_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          print(f"Prepared NoMount metadata: {meta}")
+          PYEOF
 
       - name: Checkout xtinct213/android_kernel_xiaomi_sm8850 (bakasu)
         uses: actions/checkout@v4
@@ -926,11 +1070,35 @@ jobs:
           rm -rf susfs_latest bakasu_latest
 
           cd kernel_prep
-          # 4. Integrate NoMount (v2.3.1 stable) on top of the SuSFS-patched fs/Makefile
-          curl -LSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh" | bash
-          rm -f fs/nomount
-          cp -r NoMount/kernel/src fs/nomount
+          # 4. Integrate NoMount on top of the SuSFS-patched fs/Makefile, pinned in lockstep with the bundled module ZIP
+          NM_SHA=""
+          if [ -f /tmp/nomount_dl/nomount_meta.json ]; then
+            NM_SHA=$(jq -r '.sha // ""' /tmp/nomount_dl/nomount_meta.json)
+          fi
+          if [ "$USE_NOMOUNT_DEV" = "true" ]; then
+            curl -fLSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -s dev
+            if [ -n "$NM_SHA" ] && [ -d NoMount/.git ]; then
+              CUR_NM_SHA=$(git -C NoMount rev-parse HEAD)
+              if [[ "$CUR_NM_SHA" != "$NM_SHA"* ]]; then
+                echo "Syncing NoMount dev kernel source ($CUR_NM_SHA) -> exact CI module commit ($NM_SHA)"
+                git -C NoMount fetch --unshallow origin dev 2>/dev/null || git -C NoMount fetch origin dev
+                git -C NoMount checkout "$NM_SHA"
+              fi
+            fi
+          else
+            curl -fLSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh" | bash
+          fi
+          if [ -d NoMount/.git ]; then
+            echo "Integrated NoMount kernel source at: $(git -C NoMount log -1 --oneline)"
+          fi
+          NM_SRC=$(readlink -f fs/nomount 2>/dev/null || true)
+          [ -d "$NM_SRC" ] || NM_SRC="$(pwd)/NoMount/kernel/src"
+          rm -rf /tmp/nm_src_copy
+          cp -r "$NM_SRC" /tmp/nm_src_copy
+          rm -rf fs/nomount
+          mv /tmp/nm_src_copy fs/nomount
           rm -rf NoMount
+          git status --short
 
           # 5. Declare KSU_SUSFS_PRIORITY_UID_FILTER fallback in Kconfig (auto-removed once if BakaSU defines it)
           cat << 'EOF' >> fs/nomount/Kconfig
@@ -1401,7 +1569,7 @@ jobs:
             echo "No kokuban build log found under $GITHUB_WORKSPACE/kokuban-work/logs"
           fi
 
-      - name: Collect Kernel ZIP, Verify All Hardening & Symbols, and Finalize Manager APK
+      - name: Collect Kernel ZIP, Verify All Hardening & Symbols, and Finalize Bundle
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/artifact_out"
@@ -1590,10 +1758,16 @@ jobs:
             fi
           fi
 
-          # 10. Copy compiled AnyKernel3 ZIP
+          # 10. Copy compiled AnyKernel3 ZIP tagged with matched NoMount commit/release
           APP_TAG="PublicMgr"
           if [ "$BUILD_PRIVATE_MANAGER" = "true" ]; then
             APP_TAG="PrivateMgr"
+          fi
+          NM_TAG="dev"
+          NM_ZIP_NAME=""
+          if [ -f /tmp/nomount_dl/nomount_meta.json ]; then
+            NM_TAG=$(jq -r '.tag // "dev"' /tmp/nomount_dl/nomount_meta.json)
+            NM_ZIP_NAME=$(jq -r '.zip_name // ""' /tmp/nomount_dl/nomount_meta.json)
           fi
           KERNEL_ZIP=$(find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" -print -quit)
           if [ -z "$KERNEL_ZIP" ]; then
@@ -1601,7 +1775,14 @@ jobs:
             find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -maxdepth 4 || true
             exit 1
           fi
-          cp -v "$KERNEL_ZIP" "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${APP_TAG}-NoMount.zip"
+          cp -v "$KERNEL_ZIP" "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-BakaSU-${KSU_VER}-SuSFS-${SUSFS_VER}-${APP_TAG}-NoMount-${NM_TAG}.zip"
+
+          # Verify bundled NoMount module ZIP is present in artifact_out/
+          if [ -z "$NM_ZIP_NAME" ] || [ ! -f "$GITHUB_WORKSPACE/artifact_out/$NM_ZIP_NAME" ]; then
+            echo "ERROR: Expected bundled NoMount module ZIP ($NM_ZIP_NAME) missing from artifact_out!"
+            exit 1
+          fi
+          echo "Verified bundled NoMount module ZIP: $NM_ZIP_NAME"
 
           # 11. Fetch public arm64-v8a BakaSU Manager APK ONLY if build_private_manager=false
           if [ "$BUILD_PRIVATE_MANAGER" != "true" ]; then
@@ -1613,18 +1794,4 @@ jobs:
                 APK_FILE=$(find /tmp/bakasu_apk -type f -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" -print -quit)
               fi
               if [ -n "$APK_FILE" ]; then
-                cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/BakaSU-Manager-${KSU_VER}-arm64-v8a.apk"
-              fi
-            fi
-          fi
-
-          ls -lh "$GITHUB_WORKSPACE/artifact_out"
-
-      - name: Upload Kernel ZIP & BakaSU Manager Bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: XtinctionKernel-BakaSU-Bundle
-          if-no-files-found: error
-          path: |
-            artifact_out/*.zip
-            artifact_out/*.apk
+                cp -v "$APK_FILE" "$GITHUB_WORKSPACE/artifact_out/
