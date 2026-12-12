@@ -35,12 +35,19 @@ Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
 - `BakaSU-Private-*-arm64-v8a.apk` — Matching **SysHelper** Manager APK
 - `NoMount-v2.3.1-*.zip` — Matching **NoMount** companion module archive
 
-### Flashing Steps
+## About `SysHelper` & Manager Notice
 
-1. Back up your current `boot`, `init_boot`, and `dtbo` partitions in recovery (OrangeFox/TWRP).
-2. Extract the bundle and install **`BakaSU-Private-*-arm64-v8a.apk`** (**SysHelper**). *(If upgrading from the public BakaSU Manager, keep the old Manager installed until after the new kernel boots.)*
-3. Flash **`XtinctionKernel-BakaSU-*.zip`** in recovery or your preferred AnyKernel3 flasher, then reboot.
-4. Open **SysHelper → Modules → Install from storage**, flash the bundled **`NoMount-v2.3.1-*.zip`**, and reboot. *(If upgrading from the public Manager, uninstall the old Manager app afterward and reboot once.)*
+* **Why BakaSU appears as `SysHelper`:** The Manager APK is packaged under a generic system-utility name (`SysHelper` / `io.xtinct.syshelper`) so it blends in with standard system components and avoids basic package-name detection.
+* **"Unofficial" / Official Build Notice:** Any unofficial-build warning displayed inside the Manager UI is purely aesthetic—it appears because the APK is compiled with a custom package name and signature matched to this kernel, and does not affect root or module functionality.
+
+---
+
+## Bundle Contents & Installation
+
+Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
+* `XtinctionKernel-BakaSU-*-NoMount-*.zip` — AnyKernel3 flashable kernel ZIP
+* `BakaSU-Private-*-arm64-v8a.apk` — Matching **SysHelper** Manager APK
+* `NoMount-v2.3.1-*.zip` — Matching NoMount metamodule ZIP
 
 > **Disclaimer:** Flashing custom kernels carries inherent risk. Always keep a full backup of your stock partitions before flashing.
 
