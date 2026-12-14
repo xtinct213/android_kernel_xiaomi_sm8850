@@ -1,4 +1,4 @@
-name: Build SM8850 (Latest BakaSU + Latest SuSFS + Private Manager + BRENE + NoMount Dev)
+name: Build SM8850 (Latest BakaSU + SuSFS 2.5+ + Private Manager + BRENE + NoMount Stable)
 
 on:
   workflow_dispatch:
@@ -19,7 +19,17 @@ on:
         default: "SysHelper"
         type: string
       use_nomount_dev:
-        description: "Build NoMount from latest dev branch and bundle matching dev CI module ZIP (false = stable release)"
+        description: "Use unstable NoMount dev CI build instead of latest stable release (false = stable release)"
+        required: false
+        default: false
+        type: boolean
+      min_susfs_version:
+        description: "Fail fast before compiling if gki-android16-6.12 SUSFS_VERSION is below this (e.g. 2.5.0; blank = skip)"
+        required: false
+        default: "2.5.0"
+        type: string
+      strict_susfs_parity:
+        description: "Fail build if any upstream SuSFS hunk, Kconfig flag, or CMD_SUSFS_* ioctl is missing/unwired"
         required: false
         default: true
         type: boolean
@@ -31,7 +41,9 @@ env:
   BUILD_PRIVATE_MANAGER: ${{ inputs.build_private_manager == false && 'false' || 'true' }}
   APP_PKG: ${{ inputs.manager_package_name || 'io.xtinct.syshelper' }}
   APP_LABEL: ${{ inputs.manager_app_name || 'SysHelper' }}
-  USE_NOMOUNT_DEV: ${{ inputs.use_nomount_dev == false && 'false' || 'true' }}
+  USE_NOMOUNT_DEV: ${{ inputs.use_nomount_dev == true && 'true' || 'false' }}
+  MIN_SUSFS_VERSION: ${{ inputs.min_susfs_version || '' }}
+  STRICT_SUSFS_PARITY: ${{ inputs.strict_susfs_parity == false && 'false' || 'true' }}
 
 jobs:
   build-kernel:
@@ -283,25 +295,35 @@ jobs:
           # 8. Immediately scrub private keystore & manager source from disk (keep only public cert JSON)
           rm -rf /tmp/priv_keys/signing.jks /tmp/priv_keys/signing.der /tmp/priv_keys/aligned.apk /tmp/ksud_dl bakasu_app
 
-      - name: Fetch Matching NoMount Module ZIP (Latest Dev CI or Stable Release)
+      - name: Fetch Matching NoMount Module ZIP (Stable Release or Dev CI)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/artifact_out" /tmp/nomount_dl
           python3 - << 'PYEOF'
           import json, os, pathlib, re, shutil, urllib.parse, urllib.request, zipfile
 
-          use_dev = os.environ.get("USE_NOMOUNT_DEV", "true").lower() == "true"
+          use_dev = os.environ.get("USE_NOMOUNT_DEV", "false").lower() == "true"
           out_dir = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "artifact_out"
           dl_dir = pathlib.Path("/tmp/nomount_dl")
+          gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
           ua = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) GitHubActions/1.0"}
 
+          def headers_for(url):
+              hdrs = dict(ua)
+              if gh_token and urllib.parse.urlparse(url).netloc == "api.github.com":
+                  hdrs["Authorization"] = f"Bearer {gh_token}"
+                  hdrs["Accept"] = "application/vnd.github+json"
+              return hdrs
+
           def fetch_bytes(url, timeout=30):
-              req = urllib.request.Request(url, headers=ua)
+              req = urllib.request.Request(url, headers=headers_for(url))
               with urllib.request.urlopen(req, timeout=timeout) as resp:
                   return resp.read()
 
           def download_file(url, dest, timeout=120):
-              req = urllib.request.Request(url, headers=ua)
+              req = urllib.request.Request(url, headers=headers_for(url))
               with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as f:
                   shutil.copyfileobj(resp, f)
 
@@ -356,15 +378,28 @@ jobs:
               assert dl_url, "ERROR: Could not resolve latest NoMount dev CI module artifact!"
               nm_tag = f"dev-{nm_sha}" if nm_sha else "dev"
           else:
-              rel = json.loads(fetch_bytes("https://api.github.com/repos/maxsteeel/nomount/releases/latest").decode("utf-8"))
-              nm_tag = rel.get("tag_name", "stable")
-              for asset in rel.get("assets", []):
-                  if asset["name"].startswith("NoMount-") and asset["name"].endswith(".zip"):
-                      dl_url = asset["browser_download_url"]
-                      artifact_name = asset["name"]
-                      break
-              assert dl_url, f"ERROR: Could not find NoMount-*.zip asset in release {nm_tag}!"
-              print(f"Resolved latest NoMount stable release asset: {artifact_name} ({nm_tag})")
+              try:
+                  rel = json.loads(fetch_bytes("https://api.github.com/repos/maxsteeel/nomount/releases/latest").decode("utf-8"))
+                  nm_tag = rel.get("tag_name", "stable")
+                  for asset in rel.get("assets", []):
+                      if asset["name"].startswith("NoMount-") and asset["name"].endswith(".zip"):
+                          dl_url = asset["browser_download_url"]
+                          artifact_name = asset["name"]
+                          break
+                  if dl_url:
+                      print(f"Resolved latest NoMount stable release asset via Releases API: {artifact_name} ({nm_tag})")
+              except Exception as e:
+                  print(f"Warning: GitHub Releases API fetch failed ({e}); trying master/update.json fallback")
+
+              if not dl_url:
+                  upd = json.loads(fetch_bytes("https://raw.githubusercontent.com/maxsteeel/nomount/master/update.json").decode("utf-8"))
+                  dl_url = upd.get("zipUrl")
+                  nm_tag = upd.get("version") or nm_tag or "stable"
+                  if dl_url:
+                      artifact_name = pathlib.Path(urllib.parse.urlparse(dl_url).path).name
+                      print(f"Resolved latest NoMount stable release asset via update.json: {artifact_name} ({nm_tag})")
+
+              assert dl_url, f"ERROR: Could not find NoMount-*.zip asset for stable release ({nm_tag})!"
 
           raw_zip = dl_dir / "downloaded.zip"
           print(f"Downloading {dl_url} ...")
@@ -424,9 +459,74 @@ jobs:
           git clone -b gki-android16-6.12 https://gitlab.com/simonpunk/susfs4ksu.git susfs_latest
           SUSFS_LATEST_SHA=$(git -C susfs_latest rev-parse HEAD)
 
-          # 1b. Fetch latest BakaSU commit graph (main) to verify mi17_sm8850 tracks latest main
+          # 1b. Sparse-checkout BakaSU kernel/ (preserves full commit graph + allows pre-build ioctl/Kconfig audit)
           git clone --filter=blob:none --no-checkout -b main https://github.com/Baka-SU/BakaSU.git bakasu_latest
           BAKASU_LATEST_SHA=$(git -C bakasu_latest rev-parse HEAD)
+          git -C bakasu_latest sparse-checkout init --cone
+          git -C bakasu_latest sparse-checkout set kernel
+          git -C bakasu_latest checkout
+
+          # 1c. Fail-fast preflight: verify SuSFS version, extract active Kconfig flags, and verify BakaSU ioctl parity
+          python3 - << 'PYEOF'
+          import os, pathlib, re, sys
+
+          strict = os.environ.get("STRICT_SUSFS_PARITY", "true").lower() == "true"
+          min_ver = os.environ.get("MIN_SUSFS_VERSION", "").strip().lstrip("v")
+
+          susfs_h = pathlib.Path("susfs_latest/kernel_patches/include/linux/susfs.h")
+          def_h = pathlib.Path("susfs_latest/kernel_patches/include/linux/susfs_def.h")
+          susfs_c = pathlib.Path("susfs_latest/kernel_patches/fs/susfs.c")
+          patch_f = pathlib.Path("susfs_latest/kernel_patches/50_add_susfs_in_gki-android16-6.12.patch")
+
+          m_ver = re.search(r'SUSFS_VERSION\s+"([^"]+)"', susfs_h.read_text(encoding="utf-8", errors="replace"))
+          cur_ver = m_ver.group(1) if m_ver else "unknown"
+          print(f"Upstream gki-android16-6.12 SUSFS_VERSION: {cur_ver}")
+
+          def ver_tuple(v):
+              return tuple(int(x) for x in re.findall(r"\d+", v))
+
+          if min_ver and (cur_ver == "unknown" or ver_tuple(cur_ver) < ver_tuple(min_ver)):
+              msg = f"Upstream gki-android16-6.12 is at {cur_ver}, below required min_susfs_version={min_ver}"
+              if strict:
+                  sys.exit(f"ERROR: {msg}")
+              print(f"::warning::{msg}")
+
+          # Extract active CONFIG_KSU_SUSFS_* flags referenced in preprocessor guards across upstream SuSFS
+          excluded = {"CONFIG_KSU_SUSFS_SUS_SU", "CONFIG_KSU_SUSFS_DEBUG"}
+          active_cfgs = set()
+          guard_re = re.compile(
+              r"(?:#\s*(?:ifdef|if\s+defined\s*\(?|elif\s+defined\s*\(?)\s*|IS_ENABLED\s*\(\s*)"
+              r"(CONFIG_KSU_SUSFS_[A-Z0-9_]+)"
+          )
+          for src_f in (susfs_h, def_h, susfs_c, patch_f):
+              if src_f.exists():
+                  for line in src_f.read_text(encoding="utf-8", errors="replace").splitlines():
+                      if line.lstrip().startswith(("-", "//", "/*")):
+                          continue
+                      for m in guard_re.finditer(line):
+                          flag = m.group(1)
+                          if flag not in excluded:
+                              active_cfgs.add(flag)
+          active_cfgs.add("CONFIG_KSU_SUSFS")
+          sorted_cfgs = sorted(active_cfgs)
+          pathlib.Path("/tmp/susfs_active_configs.txt").write_text("\n".join(sorted_cfgs) + "\n", encoding="utf-8")
+          print(f"Discovered {len(sorted_cfgs)} active SuSFS Kconfig flag(s): {sorted_cfgs}")
+
+          # Pre-build CMD_SUSFS_* ioctl parity check against BakaSU main
+          cmds = sorted(set(re.findall(r"#define\s+(CMD_SUSFS_[A-Z0-9_]+)\b", def_h.read_text(encoding="utf-8", errors="replace"))))
+          ksu_blob = "\n".join(
+              f.read_text(encoding="utf-8", errors="replace")
+              for f in pathlib.Path("bakasu_latest/kernel").rglob("*.[ch]")
+          )
+          unwired = [c for c in cmds if c not in ksu_blob]
+          if unwired:
+              msg = f"BakaSU main is missing upstream SuSFS ioctl(s): {unwired}"
+              if strict:
+                  sys.exit(f"ERROR: {msg}")
+              print(f"::warning::{msg}")
+          else:
+              print(f"Pre-build ioctl parity PASS: all {len(cmds)} CMD_SUSFS_* commands wired in BakaSU main")
+          PYEOF
 
           # 2 & 3. Upgrade pinned SuSFS ref in ci_center,
           #        override mi17_sm8850 repo to dedicated fork & ensure BBG is absent in projects.json,
@@ -774,25 +874,68 @@ jobs:
                       print(f"Warning: filtered {fname} ({label}) --dry-run failed: {res.stderr.decode(errors='replace').strip()}")
               print(f"Fell back to stock {fname} (all SuSFS hunks skipped; native BakaSU selinux_hide_auto.c active)")
 
-          def merge_sys_c_priority_hunks(base_block, new_block, repo_dir):
+          failed_upgrades = []
+
+          def reanchor_patch_block(fname, patch_block, repo_dir):
+              # 1. Clean zero-fuzz apply check
+              res = subprocess.run(
+                  ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward", "--fuzz=0"],
+                  input=patch_block.encode(), capture_output=True
+              )
+              if res.returncode == 0:
+                  return patch_block, "clean"
+              # 2. Fuzz apply + git diff to emit a clean zero-fuzz hunk anchored to kernel_prep
+              res_fuzz = subprocess.run(
+                  ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward", "--fuzz=3"],
+                  input=patch_block.encode(), capture_output=True
+              )
+              if res_fuzz.returncode == 0:
+                  subprocess.run(
+                      ["patch", "-d", repo_dir, "-p1", "--forward", "--fuzz=3", "--no-backup-if-mismatch"],
+                      input=patch_block.encode(), check=True
+                  )
+                  reanchored = subprocess.check_output(
+                      ["git", "-C", repo_dir, "diff", "--", fname],
+                      text=True, errors="replace"
+                  )
+                  subprocess.run(["git", "-C", repo_dir, "checkout", "--", fname], check=True)
+                  blocks = parse_uni_blocks(reanchored)
+                  if blocks:
+                      return blocks[0][1], "reanchored"
+              return None, res.stderr.decode(errors="replace").strip()
+
+          def sync_hook_file_hunks(fname, base_block, old_block, new_block, repo_dir):
               if not new_block:
                   return base_block
-              if "PRIORITY_UID_FILTER" in base_block:
-                  print("kernel/sys.c already contains PRIORITY_UID_FILTER hunk")
+              if old_block and old_block == new_block:
                   return base_block
               base_hdr, base_hunks = split_hunks(base_block)
+              _, old_hunks = split_hunks(old_block) if old_block else ("", [])
               new_hdr, new_hunks = split_hunks(new_block)
+
+              old_bodies = {h["body"] for h in old_hunks}
+              base_bodies = {h["body"] for h in base_hunks}
               added = []
+
               for nh in new_hunks:
-                  if "PRIORITY_UID_FILTER" not in nh["raw"] and "getpriority" not in nh["raw"]:
+                  if nh["body"] in old_bodies or nh["body"] in base_bodies:
                       continue
+                  # Skip if every added code line from this hunk is already in base_block
+                  added_code = [
+                      l[1:].strip() for l in nh["body"].splitlines()
+                      if l.startswith("+") and not l.startswith("+++") and l[1:].strip()
+                  ]
+                  if added_code and all(line in base_block for line in added_code):
+                      continue
+
                   overlaps = any(
                       not (nh["old_s"] + nh["old_l"] <= bh["old_s"] or bh["old_s"] + bh["old_l"] <= nh["old_s"])
                       for bh in base_hunks
                   )
                   if overlaps:
-                      print("Warning: skipped overlapping kernel/sys.c PRIORITY_UID_FILTER hunk")
+                      failed_upgrades.append(f"{fname}: overlapping upstream hunk at line {nh['old_s']} (needs manual rebase)")
                       continue
+
                   single_diff = new_hdr + nh["raw"]
                   res = subprocess.run(
                       ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward"],
@@ -800,9 +943,13 @@ jobs:
                   )
                   if res.returncode == 0:
                       added.append(nh)
-                      print(f"Merged SuSFS PRIORITY_UID_FILTER/getpriority hunk into kernel/sys.c at line {nh['old_s']}")
+                      print(f"Merged new upstream SuSFS hunk into {fname} at line {nh['old_s']}")
                   else:
-                      print(f"Warning: kernel/sys.c getpriority hunk --dry-run failed ({res.stderr.decode(errors='replace').strip()}); keeping baseline kernel/sys.c")
+                      failed_upgrades.append(
+                          f"{fname}: new upstream hunk at line {nh['old_s']} failed --dry-run "
+                          f"({res.stderr.decode(errors='replace').strip()})"
+                      )
+
               if not added:
                   return base_block
               all_hunks = sorted(base_hunks + added, key=lambda x: x["old_s"])
@@ -956,15 +1103,12 @@ jobs:
               if fname == "scripts/kallsyms.c":
                   chosen = block
                   if fname in new_map and old_map.get(fname) != new_map[fname]:
-                      res = subprocess.run(
-                          ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
-                          input=new_map[fname].encode(), capture_output=True
-                      )
-                      if res.returncode == 0:
-                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before compile-time kallsyms hardening")
-                          chosen = new_map[fname]
+                      upgraded, status = reanchor_patch_block(fname, new_map[fname], "kernel_prep")
+                      if upgraded:
+                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} ({status}) before compile-time kallsyms hardening")
+                          chosen = upgraded
                       else:
-                          print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
+                          failed_upgrades.append(f"{fname}: upstream upgrade failed ({status})")
                   subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
                       input=chosen.encode(), check=True
@@ -974,15 +1118,12 @@ jobs:
               if fname == "security/selinux/ss/services.c":
                   chosen = block
                   if fname in new_map and old_map.get(fname) != new_map[fname]:
-                      res = subprocess.run(
-                          ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
-                          input=new_map[fname].encode(), capture_output=True
-                      )
-                      if res.returncode == 0:
-                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} before services.c patches")
-                          chosen = new_map[fname]
+                      upgraded, status = reanchor_patch_block(fname, new_map[fname], "kernel_prep")
+                      if upgraded:
+                          print(f"Upgraded {fname} to SuSFS {latest_susfs_sha[:7]} ({status}) before services.c patches")
+                          chosen = upgraded
                       else:
-                          print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
+                          failed_upgrades.append(f"{fname}: upstream upgrade failed ({status})")
                   subprocess.run(
                       ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
                       input=chosen.encode(), check=True
@@ -997,20 +1138,17 @@ jobs:
                   ])
                   services_handled = True
                   continue
-              if fname == "kernel/sys.c":
-                  block = merge_sys_c_priority_hunks(block, new_map.get(fname, ""), "kernel_prep")
+              if fname in hook_files:
+                  block = sync_hook_file_hunks(fname, block, old_map.get(fname, ""), new_map.get(fname, ""), "kernel_prep")
                   kept_blocks.append([fname, block])
                   continue
-              if fname in new_map and fname not in hook_files and old_map.get(fname) != new_map[fname]:
-                  res = subprocess.run(
-                      ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
-                      input=new_map[fname].encode(), capture_output=True
-                  )
-                  if res.returncode == 0:
-                      print(f"Upgraded {fname} in-place in mi17_sm8850.patch to SuSFS {latest_susfs_sha[:7]}")
-                      block = new_map[fname]
+              if fname in new_map and old_map.get(fname) != new_map[fname]:
+                  upgraded, status = reanchor_patch_block(fname, new_map[fname], "kernel_prep")
+                  if upgraded:
+                      print(f"Upgraded {fname} in mi17_sm8850.patch to SuSFS {latest_susfs_sha[:7]} ({status})")
+                      block = upgraded
                   else:
-                      print(f"Warning: --dry-run failed for {fname} ({latest_susfs_sha[:7]}), keeping baseline hunk: {res.stderr.decode(errors='replace').strip()}")
+                      failed_upgrades.append(f"{fname}: upstream upgrade failed ({status})")
               if fname == "kernel/kallsyms.c" and '"susfs"' in block and '"nomount"' not in block:
                   new_lines = []
                   n_rep = 0
@@ -1053,23 +1191,27 @@ jobs:
                   and fname not in hook_files
                   and fname not in selinux_filter_files
               ):
-                  res = subprocess.run(
-                      ["patch", "-d", "kernel_prep", "-p1", "--dry-run", "--forward"],
-                      input=new_block.encode(), capture_output=True
-                  )
-                  if res.returncode == 0:
+                  upgraded, status = reanchor_patch_block(fname, new_block, "kernel_prep")
+                  if upgraded:
                       if fname == "scripts/kallsyms.c":
                           subprocess.run(
                               ["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"],
-                              input=new_block.encode(), check=True
+                              input=upgraded.encode(), check=True
                           )
                           harden_scripts_kallsyms_file(pathlib.Path("kernel_prep/scripts/kallsyms.c"))
-                          print(f"Added and hardened new SuSFS file {fname} ({latest_susfs_sha[:7]})")
+                          print(f"Added and hardened new SuSFS file {fname} ({latest_susfs_sha[:7]}, {status})")
                       else:
-                          print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_susfs_sha[:7]})")
-                          kept_blocks.append([fname, new_block])
+                          print(f"Added new SuSFS file {fname} to mi17_sm8850.patch ({latest_susfs_sha[:7]}, {status})")
+                          kept_blocks.append([fname, upgraded])
                   else:
-                      print(f"Warning: --dry-run failed for new SuSFS file {fname} ({latest_susfs_sha[:7]}), skipping: {res.stderr.decode(errors='replace').strip()}")
+                      failed_upgrades.append(f"{fname}: new upstream SuSFS file failed ({status})")
+
+          if failed_upgrades:
+              print("::error::Upstream SuSFS changed hunk(s) that could not be merged cleanly into mi17_sm8850.patch:")
+              for item in failed_upgrades:
+                  print(f"  - {item}")
+              if os.environ.get("STRICT_SUSFS_PARITY", "true").lower() == "true":
+                  raise SystemExit(1)
 
           mi17_patch.write_text("".join(b[1] for b in kept_blocks), encoding="utf-8")
           PYEOF
@@ -1078,8 +1220,10 @@ jobs:
           cd kernel_prep
           # 4. Integrate NoMount on top of the SuSFS-patched fs/Makefile, pinned in lockstep with the bundled module ZIP
           NM_SHA=""
+          NM_TAG=""
           if [ -f /tmp/nomount_dl/nomount_meta.json ]; then
             NM_SHA=$(jq -r '.sha // ""' /tmp/nomount_dl/nomount_meta.json)
+            NM_TAG=$(jq -r '.tag // ""' /tmp/nomount_dl/nomount_meta.json)
           fi
           if [ "$USE_NOMOUNT_DEV" = "true" ]; then
             curl -fLSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -s dev
@@ -1093,12 +1237,21 @@ jobs:
             fi
           else
             curl -fLSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/master/kernel/setup.sh" | bash
+            if [ -n "$NM_TAG" ] && [ "$NM_TAG" != "stable" ] && [ -d NoMount/.git ]; then
+              echo "Pinning NoMount stable kernel source -> exact release tag ($NM_TAG)"
+              git -C NoMount fetch --depth=1 origin "refs/tags/${NM_TAG}:refs/tags/${NM_TAG}" 2>/dev/null || git -C NoMount fetch --tags origin
+              git -C NoMount checkout "tags/${NM_TAG}"
+            fi
           fi
           if [ -d NoMount/.git ]; then
             echo "Integrated NoMount kernel source at: $(git -C NoMount log -1 --oneline)"
           fi
-          NM_SRC=$(readlink -f fs/nomount 2>/dev/null || true)
-          [ -d "$NM_SRC" ] || NM_SRC="$(pwd)/NoMount/kernel/src"
+          if [ -d NoMount/kernel/src ]; then
+            NM_SRC="$(pwd)/NoMount/kernel/src"
+          else
+            NM_SRC=$(readlink -f fs/nomount 2>/dev/null || true)
+          fi
+          [ -d "$NM_SRC" ] || { echo "ERROR: Could not locate NoMount kernel source directory!"; exit 1; }
           rm -rf /tmp/nm_src_copy
           cp -r "$NM_SRC" /tmp/nm_src_copy
           rm -rf fs/nomount
@@ -1106,15 +1259,24 @@ jobs:
           rm -rf NoMount
           git status --short
 
-          # 5. Declare KSU_SUSFS_PRIORITY_UID_FILTER fallback in Kconfig (auto-removed once if BakaSU defines it)
-          cat << 'EOF' >> fs/nomount/Kconfig
-
-          # BEGIN_SUSFS_PRIORITY_UID_FALLBACK
-          config KSU_SUSFS_PRIORITY_UID_FILTER
-              bool "SUSFS Priority UID Filter (v2.4.0+)"
-              default y
-          # END_SUSFS_PRIORITY_UID_FALLBACK
-          EOF
+          # 5. Auto-declare fallback Kconfig symbols for all discovered SuSFS flags (auto-pruned per symbol if BakaSU defines them)
+          python3 - << 'PYEOF'
+          import pathlib
+          cfgs = [c.strip() for c in pathlib.Path("/tmp/susfs_active_configs.txt").read_text().splitlines() if c.strip()]
+          lines = ["\n"]
+          for cfg in cfgs:
+              sym = cfg.removeprefix("CONFIG_")
+              if sym == "KSU_SUSFS":
+                  continue
+              lines.append(f"# BEGIN_SUSFS_FALLBACK_{sym}\n")
+              lines.append(f"config {sym}\n")
+              lines.append(f'    bool "SUSFS {sym} (auto fallback)"\n')
+              lines.append("    default y\n")
+              lines.append(f"# END_SUSFS_FALLBACK_{sym}\n")
+          with open("fs/nomount/Kconfig", "a", encoding="utf-8") as f:
+              f.writelines(lines)
+          print(f"Added {len(cfgs) - 1} auto-prunable SuSFS Kconfig fallback(s) to fs/nomount/Kconfig")
+          PYEOF
 
           # 5a. Copy public cert metadata for private Manager binding if built
           if [ -f /tmp/priv_keys/custom_manager_sig.json ]; then
@@ -1471,15 +1633,22 @@ jobs:
           override export KBUILD_BUILD_USER := build-user
           override export KBUILD_BUILD_HOST := build-host
 
-          # Sync BakaSU (selinux_hide_auto.c + private Manager cert + Priority UID Filter) & silent SuSFS log default
-          _SYNC_BAKASU_V24 := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
+          # Sync BakaSU (selinux_hide_auto.c + private Manager cert + dynamic SuSFS flags) & silent SuSFS log default
+          _SYNC_BAKASU_SUSFS := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
             if [ -f "$(srctree)/scripts/patch_bakasu_selinux_hide.py" ]; then \
               python3 "$(srctree)/scripts/patch_bakasu_selinux_hide.py" "$(srctree)" >&2 || echo "PATCH_BAKASU_FAILED"; \
             fi; \
-            if grep -q "BEGIN_SUSFS_PRIORITY_UID_FALLBACK" "$(srctree)/fs/nomount/Kconfig" 2>/dev/null && \
-               grep -rq "config KSU_SUSFS_PRIORITY_UID_FILTER" "$(srctree)/KernelSU" 2>/dev/null; then \
-              sed -i '/# BEGIN_SUSFS_PRIORITY_UID_FALLBACK/,/# END_SUSFS_PRIORITY_UID_FALLBACK/d' "$(srctree)/fs/nomount/Kconfig" 2>/dev/null || true; \
-            fi; \
+            for sym in $$(sed -n 's/^# BEGIN_SUSFS_FALLBACK_//p' "$(srctree)/fs/nomount/Kconfig" 2>/dev/null); do \
+              if grep -rq "config $$sym\b" "$(srctree)/KernelSU" 2>/dev/null; then \
+                sed -i "/# BEGIN_SUSFS_FALLBACK_$$sym/,/# END_SUSFS_FALLBACK_$$sym/d" "$(srctree)/fs/nomount/Kconfig" 2>/dev/null || true; \
+              else \
+                for mk in "$(srctree)/KernelSU/kernel/Makefile" "$(srctree)/KernelSU/kernel/Kbuild"; do \
+                  if [ -f "$$mk" ] && ! grep -q "CONFIG_$$sym" "$$mk"; then \
+                    printf '\nccflags-y += -DCONFIG_%s=1\n' "$$sym" >> "$$mk"; \
+                  fi; \
+                done; \
+              fi; \
+            done; \
             for mk in $$(find "$(srctree)/KernelSU" -maxdepth 3 -type f \( -name "Makefile" -o -name "Kbuild" \) 2>/dev/null); do \
               if grep -q -- "-dirty" "$$mk" 2>/dev/null || grep -q "KokubanKernel" "$$mk" 2>/dev/null; then \
                 sed -i \
@@ -1489,36 +1658,22 @@ jobs:
                   -e 's/KokubanKernel/XtinctionKernel/g' "$$mk" 2>/dev/null || true; \
               fi; \
             done; \
-            for mk in "$(srctree)/KernelSU/kernel/Makefile" "$(srctree)/KernelSU/kernel/Kbuild"; do \
-              if [ -f "$$mk" ] && ! grep -q "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER" "$$mk"; then \
-                printf '\nccflags-y += -DCONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=1\n' >> "$$mk"; \
-              fi; \
-            done; \
           fi)
-          ifneq ($(findstring PATCH_BAKASU_FAILED,$(_SYNC_BAKASU_V24)),)
+          ifneq ($(findstring PATCH_BAKASU_FAILED,$(_SYNC_BAKASU_SUSFS)),)
           $(error patch_bakasu_selinux_hide.py failed; aborting build early)
           endif
           EOF
 
           echo "ccflags-y += -Wno-error" >> fs/nomount/Makefile
 
-          # 7. Append NoMount and active SuSFS 2.4 flags (keep IKCONFIG/IKCONFIG_PROC for VINTF; scrubbed at build time)
-          cat << 'EOF' >> arch/arm64/configs/gki_defconfig
-          CONFIG_KSU=y
-          # CONFIG_KSU_DEBUG is not set
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_SUS_PATH=y
-          CONFIG_KSU_SUSFS_SUS_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_ENABLE_LOG=y
-          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
-          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
-          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-          CONFIG_KSU_SUSFS_SUS_MAP=y
-          CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y
-          CONFIG_NOMOUNT=y
-          EOF
+          # 7. Append base KSU/NoMount flags plus every active SuSFS flag discovered from upstream
+          #    (keep IKCONFIG/IKCONFIG_PROC for VINTF; scrubbed at build time)
+          {
+            echo "CONFIG_KSU=y"
+            echo "# CONFIG_KSU_DEBUG is not set"
+            sed 's/$/=y/' /tmp/susfs_active_configs.txt
+            echo "CONFIG_NOMOUNT=y"
+          } >> arch/arm64/configs/gki_defconfig
 
           # 8. Remove stray patch backups, stage ONLY new/combined files, and verify 0 duplicates
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
@@ -1726,25 +1881,29 @@ jobs:
             echo "Verified stock AOSP build identity: build-user@build-host"
           fi
 
-          # 9. Audit SuSFS Kconfig & CMD_SUSFS_* ioctl parity against compiled source (informational)
+          # 9. Audit SuSFS Kconfig & CMD_SUSFS_* ioctl parity against compiled source (strict gate when enabled)
           if [ -n "$BUILD_CFG" ] && [ -n "$SUSFS_H" ]; then
             KERNEL_ROOT=$(dirname "$(dirname "$(dirname "$SUSFS_H")")")
             if [ -f "$KERNEL_ROOT/fs/susfs.c" ]; then
               echo "=== SuSFS Kconfig & ioctl parity audit ==="
               python3 - "$KERNEL_ROOT" "$BUILD_CFG" << 'PYEOF'
-          import pathlib, re, sys
+          import os, pathlib, re, sys
+          strict = os.environ.get("STRICT_SUSFS_PARITY", "true").lower() == "true"
+          audit_failed = False
           kroot = pathlib.Path(sys.argv[1])
           cfg_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
           enabled_cfgs = set(re.findall(r"^(CONFIG_KSU_SUSFS_[A-Z0-9_]+)=y$", cfg_text, flags=re.MULTILINE))
+          excluded = {"CONFIG_KSU_SUSFS_SUS_SU", "CONFIG_KSU_SUSFS_DEBUG"}
           src_cfgs = set()
           for rel in ("fs/susfs.c", "include/linux/susfs.h", "include/linux/susfs_def.h"):
               p = kroot / rel
               if p.exists():
                   src_cfgs.update(re.findall(r"\bCONFIG_KSU_SUSFS_[A-Z0-9_]+\b", p.read_text(encoding="utf-8", errors="replace")))
-          missing_cfgs = sorted(c for c in src_cfgs - enabled_cfgs if c != "CONFIG_KSU_SUSFS_SUS_SU")
+          missing_cfgs = sorted(c for c in src_cfgs - enabled_cfgs if c not in excluded)
           print(f"SuSFS configs enabled in .config: {len(enabled_cfgs)}")
           if missing_cfgs:
-              print(f"WARNING: SuSFS Kconfig option(s) in source not enabled in .config: {missing_cfgs}")
+              print(f"::error::SuSFS Kconfig option(s) in source not enabled in .config: {missing_cfgs}")
+              audit_failed = True
           else:
               print("All active SuSFS source Kconfig options are enabled in .config")
           def_h = kroot / "include/linux/susfs_def.h"
@@ -1757,9 +1916,12 @@ jobs:
               )
               unwired = [c for c in cmds if c not in ksu_blob]
               if unwired:
-                  print(f"WARNING: Upstream SuSFS ioctl command(s) not yet referenced in BakaSU KernelSU/kernel/: {unwired}")
+                  print(f"::error::Upstream SuSFS ioctl command(s) not wired in BakaSU KernelSU/kernel/: {unwired}")
+                  audit_failed = True
               else:
                   print(f"All {len(cmds)} CMD_SUSFS_* ioctl commands are referenced in BakaSU")
+          if audit_failed and strict:
+              sys.exit(1)
           PYEOF
             fi
           fi
@@ -1769,10 +1931,14 @@ jobs:
           if [ "$BUILD_PRIVATE_MANAGER" = "true" ]; then
             APP_TAG="PrivateMgr"
           fi
-          NM_TAG="dev"
+          NM_DEFAULT_TAG="stable"
+          if [ "$USE_NOMOUNT_DEV" = "true" ]; then
+            NM_DEFAULT_TAG="dev"
+          fi
+          NM_TAG="$NM_DEFAULT_TAG"
           NM_ZIP_NAME=""
           if [ -f /tmp/nomount_dl/nomount_meta.json ]; then
-            NM_TAG=$(jq -r '.tag // "dev"' /tmp/nomount_dl/nomount_meta.json)
+            NM_TAG=$(jq -r --arg def "$NM_DEFAULT_TAG" '.tag // $def' /tmp/nomount_dl/nomount_meta.json)
             NM_ZIP_NAME=$(jq -r '.zip_name // ""' /tmp/nomount_dl/nomount_meta.json)
           fi
           KERNEL_ZIP=$(find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" -print -quit)
