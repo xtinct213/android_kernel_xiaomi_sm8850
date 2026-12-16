@@ -1,0 +1,1478 @@
+name: Build SM8850 (FinaSU Latest CI + SUSFS Inline + Magic Mount + Private Manager + Max Stealth)
+
+on:
+  workflow_dispatch:
+    inputs:
+      finasu_channel:
+        description: "FinaSU channel (ci = latest successful master CI run + exact commit lock; release = latest official Release; master = HEAD + release fallback)"
+        required: false
+        default: "ci"
+        type: choice
+        options:
+          - ci
+          - release
+          - master
+      finasu_commit:
+        description: "Optional FinaSU commit SHA or tag to pin (overrides finasu_channel when set)"
+        required: false
+        default: ""
+        type: string
+      build_private_manager:
+        description: "Build private FinaSU Manager APK (custom package + private signing key locked into kernel)"
+        required: false
+        default: true
+        type: boolean
+      manager_package_name:
+        description: "Custom Manager applicationId (used when build_private_manager=true)"
+        required: false
+        default: "io.xtinct.syshelper"
+        type: string
+      manager_app_name:
+        description: "Custom Manager display label (used when build_private_manager=true)"
+        required: false
+        default: "SysHelper"
+        type: string
+      use_susfs_inline:
+        description: "Enable CONFIG_KSU_HOOK_SUSFS_INLINE (zero-kprobe ARM64 direct inline backend; false = Tracepoint fallback)"
+        required: false
+        default: true
+        type: boolean
+      require_preinit:
+        description: "Pass KSU_REQUIRE_PREINIT=1 to fail fast if target UAPI headers are unavailable during build"
+        required: false
+        default: false
+        type: boolean
+      min_susfs_version:
+        description: "Fail fast before compiling if gki-android16-6.12 SUSFS_VERSION is below this (blank = skip)"
+        required: false
+        default: "2.4.0"
+        type: string
+      strict_susfs_parity:
+        description: "Fail build if any upstream SuSFS hunk cannot merge cleanly or any active Kconfig flag is missing from .config"
+        required: false
+        default: true
+        type: boolean
+      susfs_commit:
+        description: "Optional SuSFS commit SHA or ref on gki-android16-6.12 to pin (blank = latest HEAD)"
+        required: false
+        default: ""
+        type: string
+
+env:
+  FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
+  FINASU_REPO: "LyraVoid/FinaSU"
+  KBUILD_BUILD_USER: "build-user"
+  KBUILD_BUILD_HOST: "build-host"
+  FINASU_CHANNEL: ${{ inputs.finasu_channel || 'ci' }}
+  FINASU_COMMIT: ${{ inputs.finasu_commit || '' }}
+  BUILD_PRIVATE_MANAGER: ${{ inputs.build_private_manager == false && 'false' || 'true' }}
+  APP_PKG: ${{ inputs.manager_package_name || 'io.xtinct.syshelper' }}
+  APP_LABEL: ${{ inputs.manager_app_name || 'SysHelper' }}
+  USE_SUSFS_INLINE: ${{ inputs.use_susfs_inline == false && 'false' || 'true' }}
+  REQUIRE_PREINIT: ${{ inputs.require_preinit == true && 'true' || 'false' }}
+  MIN_SUSFS_VERSION: ${{ inputs.min_susfs_version || '' }}
+  STRICT_SUSFS_PARITY: ${{ inputs.strict_susfs_parity == false && 'false' || 'true' }}
+  SUSFS_COMMIT: ${{ inputs.susfs_commit || '' }}
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::ForceIPv4=true"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y --no-install-recommends \
+            git curl wget zip unzip tar xz-utils bc bison flex \
+            build-essential libssl-dev libelf-dev libdw-dev dwarves python3 \
+            ccache rsync jq cpio kmod clang lld llvm
+
+      - name: Resolve FinaSU Ref & Download Matching CI or Release Manager/ksud
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/finasu_official "$GITHUB_WORKSPACE/artifact_out"
+          python3 - << 'PYEOF'
+          import io, json, os, pathlib, shutil, urllib.parse, urllib.request, zipfile
+
+          repo = os.environ["FINASU_REPO"]
+          channel = os.environ.get("FINASU_CHANNEL", "ci").strip().lower()
+          pinned = os.environ.get("FINASU_COMMIT", "").strip()
+          build_priv = os.environ.get("BUILD_PRIVATE_MANAGER", "true").lower() == "true"
+          gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          out_dir = pathlib.Path("/tmp/finasu_official")
+
+          def headers_for(url):
+              h = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) GitHubActions/1.0"}
+              if gh_token and urllib.parse.urlparse(url).netloc == "api.github.com":
+                  h["Authorization"] = f"Bearer {gh_token}"
+                  h["Accept"] = "application/vnd.github+json"
+              return h
+
+          def fetch_json(url):
+              req = urllib.request.Request(url, headers=headers_for(url))
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode("utf-8"))
+
+          def download(url, dest):
+              req = urllib.request.Request(url, headers=headers_for(url))
+              with urllib.request.urlopen(req, timeout=180) as r, open(dest, "wb") as f:
+                  shutil.copyfileobj(r, f)
+
+          def extract_from_zip(zf, want_elf):
+              names = zf.namelist()
+              apks = [n for n in names if n.lower().endswith(".apk") and "debug" not in n.lower()]
+              if apks:
+                  pick = next(
+                      (n for n in apks if "arm64" in n.lower() or "aarch64" in n.lower() or "universal" in n.lower()),
+                      apks[0],
+                  )
+                  return ("apk", pathlib.Path(pick).name, zf.read(pick))
+              if want_elf:
+                  bins = [
+                      n for n in names
+                      if not n.endswith("/") and (pathlib.Path(n).name in ("ksud", "libksud.so") or "ksud" in n.lower())
+                  ]
+                  for b in bins:
+                      data = zf.read(b)
+                      if data[:4] == b"\x7fELF":
+                          return ("ksud", pathlib.Path(b).name, data)
+              for inner in [n for n in names if n.lower().endswith(".zip")]:
+                  with zipfile.ZipFile(io.BytesIO(zf.read(inner)), "r") as izf:
+                      hit = extract_from_zip(izf, want_elf)
+                      if hit:
+                          return hit
+              return None
+
+          apk_path = out_dir / "official_manager.apk"
+          ksud_path = out_dir / "ci_libksud.so"
+          target_ref = ""
+          source_label = ""
+          apk_name = ""
+
+          # 1. Try latest successful master/main CI run (via GitHub Actions API + nightly.link)
+          if channel == "ci" and not pinned:
+              try:
+                  repo_info = fetch_json(f"https://api.github.com/repos/{repo}")
+                  default_branch = repo_info.get("default_branch", "master")
+                  runs = fetch_json(
+                      f"https://api.github.com/repos/{repo}/actions/runs?branch={urllib.parse.quote(default_branch)}&status=success&event=push&per_page=15"
+                  ).get("workflow_runs", [])
+                  if not runs:
+                      runs = fetch_json(
+                          f"https://api.github.com/repos/{repo}/actions/runs?branch={urllib.parse.quote(default_branch)}&status=success&per_page=15"
+                      ).get("workflow_runs", [])
+
+                  for run in runs:
+                      arts = [
+                          a for a in fetch_json(run["artifacts_url"]).get("artifacts", [])
+                          if not a.get("expired")
+                      ]
+                      apk_art = None
+                      ksud_art = None
+                      for a in arts:
+                          nl = a["name"].lower()
+                          if any(k in nl for k in ("manager", "apk", "finasu")) and "debug" not in nl and "lkm" not in nl:
+                              if apk_art is None or "release" in nl or "arm64" in nl:
+                                  apk_art = a
+                          if "ksud" in nl and ("aarch64" in nl or "arm64" in nl):
+                              ksud_art = a
+
+                      chosen = apk_art or (ksud_art if build_priv else None)
+                      if not chosen:
+                          continue
+
+                      art_zip = out_dir / "ci_artifact.zip"
+                      nl_url = f"https://nightly.link/{repo}/actions/artifacts/{chosen['id']}.zip"
+                      print(f"Downloading FinaSU CI artifact '{chosen['name']}' from run #{run['run_number']} ({run['head_sha'][:7]})...")
+                      download(nl_url, art_zip)
+
+                      with zipfile.ZipFile(art_zip, "r") as zf:
+                          hit = extract_from_zip(zf, want_elf=build_priv)
+                      if hit:
+                          kind, fname, payload = hit
+                          if kind == "apk":
+                              apk_path.write_bytes(payload)
+                              apk_name = fname
+                              target_ref = run["head_sha"]
+                              source_label = f"ci-{run['head_sha'][:7]}"
+                              print(f"Resolved CI Manager APK: {apk_name} locked to commit {target_ref}")
+                              break
+                          elif kind == "ksud":
+                              ksud_path.write_bytes(payload)
+                              target_ref = run["head_sha"]
+                              source_label = f"ci-{run['head_sha'][:7]}"
+                              print(f"Resolved CI ksud ELF ({len(payload)}B) locked to commit {target_ref}")
+                              break
+              except Exception as e:
+                  print(f"::warning::FinaSU CI artifact fetch failed ({e}); falling back to latest official Release")
+
+          # 2. Release channel, pinned ref, or fallback when CI artifacts are unavailable
+          if not apk_path.exists() and not ksud_path.exists():
+              rel = None
+              try:
+                  if pinned:
+                      try:
+                          rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(pinned)}")
+                      except Exception:
+                          rel = None
+                  if rel is None:
+                      rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest")
+              except Exception as e:
+                  print(f"Warning: /releases/latest failed ({e}); trying /releases?per_page=5")
+                  rels = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=5")
+                  assert rels, f"ERROR: No releases found in {repo}"
+                  rel = rels[0]
+
+              tag_name = rel.get("tag_name", "")
+              apks = [a for a in rel.get("assets", []) if a["name"].lower().endswith(".apk")]
+              apk_asset = None
+              for a in apks:
+                  nl = a["name"].lower()
+                  if ("arm64" in nl or "aarch64" in nl or "universal" in nl) and "debug" not in nl:
+                      apk_asset = a
+                      break
+              if not apk_asset and apks:
+                  apk_asset = next((a for a in apks if "debug" not in a["name"].lower()), apks[0])
+
+              assert apk_asset, f"ERROR: No Manager APK asset found in {repo} release {tag_name}!"
+              print(f"Downloading official FinaSU Release APK ({tag_name}): {apk_asset['name']}")
+              download(apk_asset["browser_download_url"], apk_path)
+              apk_name = apk_asset["name"]
+              target_ref = pinned if pinned else (tag_name if channel in ("release", "ci") and tag_name else "")
+              source_label = tag_name or "HEAD"
+
+          meta = {
+              "repo": repo,
+              "channel": channel,
+              "source": source_label,
+              "target_ref": target_ref,
+              "apk_name": apk_name,
+              "has_apk": apk_path.exists(),
+              "has_ksud": ksud_path.exists(),
+          }
+          (out_dir / "finasu_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          print(f"Resolved FinaSU build target: {meta}")
+          PYEOF
+
+      - name: Set up JDK 21 (for Private FinaSU Manager build)
+        if: env.BUILD_PRIVATE_MANAGER == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build Private FinaSU Manager APK (Custom Package + Private Keystore)
+        if: env.BUILD_PRIVATE_MANAGER == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.MANAGER_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.MANAGER_KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.MANAGER_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MANAGER_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifact_out" /tmp/priv_keys
+
+          # 1. Prepare private signing keystore (persistent GitHub Secret or runner-only ephemeral fallback)
+          if [ -n "${KEYSTORE_B64:-}" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > /tmp/priv_keys/signing.jks
+            STORE_PASS="${KEYSTORE_PASS:?MANAGER_KEYSTORE_PASSWORD secret is required}"
+            ALIAS="${KEY_ALIAS_SECRET:-release}"
+            K_PASS="${KEY_PASS:-$STORE_PASS}"
+            echo "Using persistent private keystore from GitHub Secrets"
+          else
+            echo "::warning::MANAGER_KEYSTORE_B64 secret not configured — generating an ephemeral runner-only keystore."
+            STORE_PASS=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+            K_PASS="$STORE_PASS"
+            ALIAS="release"
+            keytool -genkeypair -noprompt -keystore /tmp/priv_keys/signing.jks \
+              -storepass "$STORE_PASS" -keypass "$K_PASS" -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android, OU=System, O=Android, L=Mountain View, ST=CA, C=US"
+          fi
+
+          # 2. Extract exact DER X.509 certificate size (hex) & SHA-256 for FinaSU kernel binding
+          keytool -exportcert -keystore /tmp/priv_keys/signing.jks \
+            -alias "$ALIAS" -storepass "$STORE_PASS" -file /tmp/priv_keys/signing.der
+          python3 - << 'PYEOF'
+          import hashlib, json, os, pathlib
+          der = pathlib.Path("/tmp/priv_keys/signing.der").read_bytes()
+          digest = hashlib.sha256(der).digest()
+          info = {
+              "size_dec": len(der),
+              "size_hex": hex(len(der)),
+              "sha256": digest.hex(),
+              "sha256_bytes": ", ".join(f"0x{b:02x}" for b in digest),
+              "sha256_c_esc": "".join(f"\\x{b:02x}" for b in digest),
+              "package_name": os.environ["APP_PKG"],
+              "app_name": os.environ["APP_LABEL"],
+          }
+          pathlib.Path("/tmp/priv_keys/custom_manager_sig.json").write_text(
+              json.dumps(info, indent=2) + "\n", encoding="utf-8"
+          )
+          print(f"Private FinaSU Manager identity: pkg={info['package_name']} size={info['size_hex']} ({info['size_dec']}B) sha256={info['sha256']}")
+          PYEOF
+
+          # 3. Treeless clone of FinaSU at exact resolved target ref (preserves full commit graph for versionCode)
+          TARGET_REF=$(jq -r '.target_ref // ""' /tmp/finasu_official/finasu_meta.json)
+          git clone --filter=blob:none "https://github.com/${FINASU_REPO}.git" finasu_app
+          if [ -n "$TARGET_REF" ]; then
+            echo "Checking out FinaSU Manager ref: $TARGET_REF"
+            git -C finasu_app cat-file -e "${TARGET_REF}^{commit}" 2>/dev/null || \
+              git -C finasu_app fetch --tags origin "$TARGET_REF" 2>/dev/null || \
+              git -C finasu_app fetch origin "$TARGET_REF"
+            git -C finasu_app checkout "$TARGET_REF"
+          fi
+          COUNT=$(git -C finasu_app rev-list --count HEAD)
+          APP_VER=$((30000 + COUNT))
+          echo "Building Private FinaSU Manager v${APP_VER} ($(git -C finasu_app log -1 --oneline))"
+
+          # 4. Install matched arm64-v8a libksud.so (embeds Folk-Mount, FolkZygisk, Sui & ksuinit) from CI ksud or CI/Release APK
+          python3 - << 'PYEOF'
+          import pathlib, shutil, zipfile
+          dst = pathlib.Path("finasu_app/manager/app/src/main/jniLibs/arm64-v8a/libksud.so")
+          dst.parent.mkdir(parents=True, exist_ok=True)
+          ksud = pathlib.Path("/tmp/finasu_official/ci_libksud.so")
+          apk = pathlib.Path("/tmp/finasu_official/official_manager.apk")
+          if ksud.exists():
+              shutil.copy2(ksud, dst)
+              print(f"Copied CI ksud ELF ({dst.stat().st_size} bytes) -> {dst}")
+          else:
+              with zipfile.ZipFile(apk, "r") as zf:
+                  cand = [n for n in zf.namelist() if n.endswith("arm64-v8a/libksud.so")]
+                  assert cand, f"ERROR: lib/arm64-v8a/libksud.so not found in {apk}!"
+                  dst.write_bytes(zf.read(cand[0]))
+                  print(f"Extracted {cand[0]} ({dst.stat().st_size} bytes) -> {dst}")
+          PYEOF
+          chmod +x finasu_app/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+
+          # 5. Patch custom applicationId & app_name across finasu_app/manager/
+          python3 - << 'PYEOF'
+          import os, pathlib, re
+          pkg = os.environ["APP_PKG"]
+          app_name = os.environ["APP_LABEL"]
+          app_root = pathlib.Path("finasu_app/manager")
+          gradle_files = sorted(app_root.rglob("*.gradle.kts"))
+          assert gradle_files, f"No *.gradle.kts files found under {app_root}"
+
+          patched_pkg = False
+          for gf in gradle_files:
+              g_src = gf.read_text(encoding="utf-8", errors="replace")
+              new_src = g_src
+              new_src, n1 = re.subn(
+                  r'((?:defaultManagerPackageName|managerPackageName)\b[^"\n]*")[^"]+(")',
+                  rf'\g<1>{pkg}\g<2>',
+                  new_src,
+              )
+              new_src, n2 = re.subn(
+                  r'(applicationId\s*=\s*")[^"]+(")',
+                  rf'\g<1>{pkg}\g<2>',
+                  new_src,
+              )
+              if n1 + n2 > 0:
+                  gf.write_text(new_src, encoding="utf-8")
+                  print(f"Patched package name in {gf.relative_to(app_root)} -> {pkg} ({n1 + n2} site(s))")
+                  patched_pkg = True
+
+          if not patched_pkg:
+              app_gradle = app_root / "app" / "build.gradle.kts"
+              g_src = app_gradle.read_text(encoding="utf-8", errors="replace")
+              new_src, n3 = re.subn(
+                  r'^([ \t]*applicationId\s*=\s*).*$',
+                  rf'\g<1>"{pkg}"',
+                  g_src,
+                  count=1,
+                  flags=re.MULTILINE,
+              )
+              assert n3 == 1, f"Could not locate applicationId under {app_root}"
+              app_gradle.write_text(new_src, encoding="utf-8")
+              print(f"Forced applicationId in app/build.gradle.kts -> {pkg}")
+
+          for sxml in (app_root / "app" / "src" / "main" / "res").glob("values*/strings.xml"):
+              stext = sxml.read_text(encoding="utf-8", errors="replace")
+              new_stext, n = re.subn(
+                  r'(<string\s+name="app_name"[^>]*>)[^<]*(</string>)',
+                  rf'\g<1>{app_name}\g<2>',
+                  stext,
+              )
+              if n:
+                  sxml.write_text(new_stext, encoding="utf-8")
+          print(f"Patched app_name in strings.xml -> {app_name}")
+          PYEOF
+
+          # 6. Accept Android SDK licenses and compile release APK via Gradle (IPv4 + retry)
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export GRADLE_OPTS="${GRADLE_OPTS:-} -Djava.net.preferIPv4Stack=true"
+          SDKMGR=$(find "$ANDROID_HOME" -maxdepth 4 -type f -name "sdkmanager" -print -quit 2>/dev/null || true)
+          if [ -n "$SDKMGR" ] && [ -x "$SDKMGR" ]; then
+            (yes || true) | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+          fi
+          cd finasu_app/manager
+          chmod +x ./gradlew
+          for attempt in 1 2 3; do
+            EXTRA_ARGS=""
+            [ "$attempt" -gt 1 ] && EXTRA_ARGS="--refresh-dependencies --stacktrace"
+            if ./gradlew :app:assembleRelease --no-daemon $EXTRA_ARGS; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "ERROR: Gradle build failed after 3 attempts"
+              exit 1
+            fi
+            echo "Gradle attempt $attempt failed; retrying in 15s..."
+            sleep 15
+          done
+          cd "$GITHUB_WORKSPACE"
+
+          # 7. Select arm64-v8a / universal release APK, zipalign, and sign with APK Signature Scheme v2 only
+          RAW_APK=$(find finasu_app/manager/app/build/outputs/apk -type f -path "*/release/*" -name "*.apk" \( -iname "*arm64*" -o -iname "*aarch64*" \) ! -iname "*wear*" -print -quit)
+          [ -z "$RAW_APK" ] && RAW_APK=$(find finasu_app/manager/app/build/outputs/apk -type f -path "*/release/*" -name "*.apk" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" ! -iname "*riscv*" ! -iname "*wear*" -print -quit)
+          [ -z "$RAW_APK" ] && RAW_APK=$(find finasu_app/manager/app/build/outputs/apk -type f -name "*.apk" ! -iname "*debug*" ! -iname "*armeabi*" ! -iname "*v7a*" ! -iname "*x86*" ! -iname "*riscv*" ! -iname "*wear*" -print -quit)
+          [ -n "$RAW_APK" ] || { echo "ERROR: No release APK produced by Gradle!"; exit 1; }
+          echo "Selected release APK: $RAW_APK"
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/priv_keys/aligned.apk
+          OUT_APK="$GITHUB_WORKSPACE/artifact_out/FinaSU-Private-${APP_VER}-arm64-v8a.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/priv_keys/signing.jks \
+            --ks-pass "pass:$STORE_PASS" \
+            --ks-key-alias "$ALIAS" \
+            --key-pass "pass:$K_PASS" \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled false \
+            --v4-signing-enabled false \
+            --out "$OUT_APK" \
+            /tmp/priv_keys/aligned.apk
+
+          VERIFY_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK")
+          echo "$VERIFY_OUT"
+          grep -Eq "v2 scheme.*:[[:space:]]*true" <<< "$VERIFY_OUT"
+          if grep -Eq "v3 scheme.*:[[:space:]]*true" <<< "$VERIFY_OUT"; then
+            echo "ERROR: APK unexpectedly verified with Signature Scheme v3!"
+            exit 1
+          fi
+          python3 -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); assert "lib/arm64-v8a/libksud.so" in z.namelist(), "lib/arm64-v8a/libksud.so missing from signed APK!"' "$OUT_APK"
+          if [ -x "$BUILD_TOOLS/aapt2" ]; then
+            BADGING=$("$BUILD_TOOLS/aapt2" dump badging "$OUT_APK")
+            head -n 5 <<< "$BADGING"
+            grep -q "name='${APP_PKG}'" <<< "$BADGING" || { echo "ERROR: APK package name mismatch!"; exit 1; }
+          fi
+
+          # 8. Scrub private keystore & manager source immediately (retain only public cert JSON)
+          rm -rf /tmp/priv_keys/signing.jks /tmp/priv_keys/signing.der /tmp/priv_keys/aligned.apk finasu_app
+
+      - name: Checkout xtinct213/android_kernel_xiaomi_sm8850 (bakasu)
+        uses: actions/checkout@v4
+        with:
+          repository: xtinct213/android_kernel_xiaomi_sm8850
+          ref: bakasu
+          fetch-depth: 1
+          path: kernel_prep
+
+      - name: Clone CI Center, Stage FinaSU, Upgrade SuSFS (Inline + Magic Mount) & Apply BRENE Stealth Hardening
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
+
+          # 1a. Fetch SuSFS (gki-android16-6.12), optionally pinned to SUSFS_COMMIT
+          git clone -b gki-android16-6.12 https://gitlab.com/simonpunk/susfs4ksu.git susfs_latest
+          if [ -n "${SUSFS_COMMIT:-}" ]; then
+            echo "Pinning SuSFS (gki-android16-6.12) to commit/ref: ${SUSFS_COMMIT}"
+            git -C susfs_latest cat-file -e "${SUSFS_COMMIT}^{commit}" 2>/dev/null || git -C susfs_latest fetch origin "${SUSFS_COMMIT}"
+            git -C susfs_latest checkout "${SUSFS_COMMIT}"
+          fi
+          SUSFS_LATEST_SHA=$(git -C susfs_latest rev-parse HEAD)
+          SUSFS_SHORT_SHA=$(git -C susfs_latest rev-parse --short=7 HEAD)
+          SUSFS_COMMIT_INFO=$(git -C susfs_latest log -1 --format="%h (%cs) %s")
+          echo "Target SuSFS gki-android16-6.12 commit: $SUSFS_COMMIT_INFO"
+
+          # 1b. Stage full-graph (treeless) FinaSU repo into /tmp/finasu_kernel_src (preserves git rev-list count)
+          TARGET_REF=$(jq -r '.target_ref // ""' /tmp/finasu_official/finasu_meta.json)
+          rm -rf /tmp/finasu_kernel_src
+          git clone --filter=blob:none "https://github.com/${FINASU_REPO}.git" /tmp/finasu_kernel_src
+          if [ -n "$TARGET_REF" ]; then
+            git -C /tmp/finasu_kernel_src cat-file -e "${TARGET_REF}^{commit}" 2>/dev/null || \
+              git -C /tmp/finasu_kernel_src fetch --tags origin "$TARGET_REF" 2>/dev/null || \
+              git -C /tmp/finasu_kernel_src fetch origin "$TARGET_REF"
+            git -C /tmp/finasu_kernel_src checkout "$TARGET_REF"
+          fi
+          FINASU_LATEST_SHA=$(git -C /tmp/finasu_kernel_src rev-parse HEAD)
+          FINASU_COUNT=$(git -C /tmp/finasu_kernel_src rev-list --count HEAD)
+          echo "Staged FinaSU kernel tree at v$((30000 + FINASU_COUNT)): $(git -C /tmp/finasu_kernel_src log -1 --format='%h (%cs) %s')"
+          printf '%s\n' "$FINASU_LATEST_SHA" > /tmp/finasu_expected_sha.txt
+
+          # 1c. Fail-fast preflight: SuSFS version floor, active Kconfig flags (INCLUDING HAS_MAGIC_MOUNT), & ioctl audit
+          SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" SUSFS_SHORT_SHA="$SUSFS_SHORT_SHA" SUSFS_COMMIT_INFO="$SUSFS_COMMIT_INFO" python3 - << 'PYEOF'
+          import json, os, pathlib, re, sys
+
+          strict = os.environ.get("STRICT_SUSFS_PARITY", "true").lower() == "true"
+          min_ver = os.environ.get("MIN_SUSFS_VERSION", "").strip().lstrip("v")
+
+          susfs_h = pathlib.Path("susfs_latest/kernel_patches/include/linux/susfs.h")
+          def_h = pathlib.Path("susfs_latest/kernel_patches/include/linux/susfs_def.h")
+          susfs_c = pathlib.Path("susfs_latest/kernel_patches/fs/susfs.c")
+
+          m_ver = re.search(r'SUSFS_VERSION\s+"([^"]+)"', susfs_h.read_text(encoding="utf-8", errors="replace"))
+          cur_ver = m_ver.group(1) if m_ver else "unknown"
+          print(f"Upstream gki-android16-6.12 SUSFS_VERSION: {cur_ver} | HEAD: {os.environ['SUSFS_COMMIT_INFO']}")
+
+          pathlib.Path("/tmp/susfs_meta.json").write_text(
+              json.dumps({
+                  "version": cur_ver,
+                  "sha": os.environ["SUSFS_LATEST_SHA"],
+                  "short_sha": os.environ["SUSFS_SHORT_SHA"],
+                  "commit_info": os.environ["SUSFS_COMMIT_INFO"],
+              }, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          def ver_tuple(v):
+              return tuple(int(x) for x in re.findall(r"\d+", v))
+
+          if min_ver and (cur_ver == "unknown" or ver_tuple(cur_ver) < ver_tuple(min_ver)):
+              msg = f"Upstream gki-android16-6.12 is at {cur_ver}, below required min_susfs_version={min_ver}"
+              if strict:
+                  sys.exit(f"ERROR: {msg}")
+              print(f"::warning::{msg}")
+
+          # Only exclude deprecated SUS_SU and DEBUG; KEEP CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT for FinaSU Folk-Mount
+          excluded = {"CONFIG_KSU_SUSFS_SUS_SU", "CONFIG_KSU_SUSFS_DEBUG"}
+          active_cfgs = {"CONFIG_KSU_SUSFS", "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT"}
+          guard_re = re.compile(
+              r"(?:#\s*(?:ifdef|ifndef)\s+|defined\s*\(\s*|IS_ENABLED\s*\(\s*)"
+              r"(CONFIG_KSU_SUSFS_[A-Z0-9_]+)"
+          )
+          for src_f in (susfs_h, def_h, susfs_c):
+              if src_f.exists():
+                  for line in src_f.read_text(encoding="utf-8", errors="replace").splitlines():
+                      if line.lstrip().startswith(("-", "//", "/*", "*")):
+                          continue
+                      for m in guard_re.finditer(line):
+                          flag = m.group(1)
+                          if flag not in excluded:
+                              active_cfgs.add(flag)
+
+          sorted_cfgs = sorted(active_cfgs)
+          pathlib.Path("/tmp/susfs_active_configs.txt").write_text("\n".join(sorted_cfgs) + "\n", encoding="utf-8")
+          print(f"Discovered {len(sorted_cfgs)} active SuSFS Kconfig flag(s) (with Magic Mount): {sorted_cfgs}")
+
+          finasu_k = pathlib.Path("/tmp/finasu_kernel_src/kernel")
+          finasu_kconfig_syms = set()
+          for kc in finasu_k.rglob("Kconfig*"):
+              if kc.is_file():
+                  finasu_kconfig_syms.update(
+                      re.findall(r"^\s*config\s+(KSU_SUSFS_[A-Z0-9_]+)\b", kc.read_text(encoding="utf-8", errors="replace"), flags=re.MULTILINE)
+                  )
+          pathlib.Path("/tmp/finasu_kconfig_syms.txt").write_text("\n".join(sorted(finasu_kconfig_syms)) + "\n", encoding="utf-8")
+
+          cmds = sorted(set(re.findall(r"#define\s+(CMD_SUSFS_[A-Z0-9_]+)\b", def_h.read_text(encoding="utf-8", errors="replace"))))
+          ksu_blob = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in finasu_k.rglob("*.[ch]"))
+          unwired = [c for c in cmds if c not in ksu_blob]
+          if unwired:
+              print(f"::warning::FinaSU does not reference upstream SuSFS ioctl(s) (continuing; pin susfs_commit if ABI diverges): {unwired}")
+          else:
+              print(f"Pre-build ioctl parity PASS: all {len(cmds)} CMD_SUSFS_* commands referenced in FinaSU")
+          PYEOF
+
+          # 2. Upgrade ci_center SuSFS SHA, override mi17_sm8850 fork & remove BBG, upgrade mi17_sm8850.patch,
+          #    KEEP security/selinux/hooks.c & selinuxfs.c SuSFS hunks intact for FinaSU native SELinux hiding,
+          #    apply BRENE stealth hardening: scripts/kallsyms.c + kernel/kallsyms.c + /proc/config.gz scrub + UID-guarded adbroot hiding
+          FORK_REPO="$FORK_REPO" SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" python3 - << 'PYEOF'
+          import json, os, pathlib, re, subprocess
+
+          fork_repo = os.environ["FORK_REPO"]
+          latest_susfs_sha = os.environ["SUSFS_LATEST_SHA"]
+          ci_root = pathlib.Path("ci_center")
+          projects_path = ci_root / "configs" / "projects.json"
+
+          def is_git_commit(repo_dir, sha):
+              if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+                  return False
+              res = subprocess.run(["git", "-C", repo_dir, "cat-file", "-t", sha], capture_output=True, text=True)
+              return res.returncode == 0 and res.stdout.strip() == "commit"
+
+          def collect_revs(obj, key_substr, in_scope=False):
+              revs = []
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      kl = k.lower()
+                      if in_scope and kl in ("revision", "rev", "commit", "sha", "ref", "tag") and isinstance(v, str):
+                          revs.append(v.strip())
+                      else:
+                          revs.extend(collect_revs(v, key_substr, in_scope or (key_substr in kl)))
+              elif isinstance(obj, list):
+                  for item in obj:
+                      revs.extend(collect_revs(item, key_substr, in_scope))
+              return revs
+
+          old_susfs_sha = None
+          if projects_path.exists():
+              try:
+                  data = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
+                  mi17_node = data.get("mi17_sm8850") or (data.get("projects") or {}).get("mi17_sm8850")
+                  candidates = (collect_revs(mi17_node, "susfs") if mi17_node else []) + collect_revs(data, "susfs")
+                  for c in candidates:
+                      if is_git_commit("susfs_latest", c):
+                          old_susfs_sha = c
+                          break
+              except Exception as e:
+                  print(f"Warning: could not parse projects.json ({e})")
+
+          if not old_susfs_sha:
+              seen = set()
+              for p in ci_root.rglob("*"):
+                  if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
+                      for m in re.findall(r"\b[0-9a-f]{40}\b", p.read_text(encoding="utf-8", errors="replace")):
+                          if m not in seen:
+                              seen.add(m)
+                              if is_git_commit("susfs_latest", m):
+                                  old_susfs_sha = m
+                                  break
+                  if old_susfs_sha:
+                      break
+
+          for p in ci_root.rglob("*"):
+              if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
+                  orig = p.read_text(encoding="utf-8", errors="replace")
+                  updated = orig
+                  if old_susfs_sha and old_susfs_sha != latest_susfs_sha:
+                      updated = re.sub(rf"\b{re.escape(old_susfs_sha)}\b", latest_susfs_sha, updated)
+                  updated = updated.replace("Kokuban-SilverWolf", "XtinctionKernel")
+                  updated = updated.replace("KokubanKernel@BakaSU", "XtinctionKernel")
+                  updated = updated.replace("KokubanKernel", "XtinctionKernel")
+                  if updated != orig:
+                      p.write_text(updated, encoding="utf-8")
+
+          if projects_path.exists():
+              pdata = json.loads(projects_path.read_text(encoding="utf-8", errors="replace"))
+              projects_root = pdata.get("projects") if isinstance(pdata.get("projects"), dict) else pdata
+              mi17_cfg = projects_root.get("mi17_sm8850")
+              if isinstance(mi17_cfg, dict):
+                  changed = False
+                  if mi17_cfg.get("repo") != fork_repo:
+                      mi17_cfg["repo"] = fork_repo
+                      changed = True
+                  if "bbg" in mi17_cfg:
+                      mi17_cfg.pop("bbg", None)
+                      changed = True
+                  if changed:
+                      projects_path.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8")
+
+          def parse_uni_blocks(text):
+              cleaned = [
+                  line for line in text.splitlines(keepends=True)
+                  if not line.startswith("diff --git ") and not re.match(r"^index [0-9a-f]+\.\.[0-9a-f]+", line)
+              ]
+              parts = re.split(r"(?=^--- a/)", "".join(cleaned), flags=re.MULTILINE)
+              blocks = []
+              for part in parts:
+                  if not part.strip():
+                      continue
+                  m = re.match(r"^--- a/([^\t\r\n]+)", part)
+                  if m:
+                      if not part.endswith("\n"):
+                          part += "\n"
+                      blocks.append([m.group(1).strip(), part])
+              return blocks
+
+          def split_hunks(block):
+              parts = re.split(r"(?=^@@ )", block, flags=re.MULTILINE)
+              hunks = []
+              for h in parts[1:]:
+                  m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)\n", h)
+                  if m:
+                      hunks.append({
+                          "old_s": int(m.group(1)),
+                          "old_l": int(m.group(2)) if m.group(2) is not None else 1,
+                          "old_l_str": m.group(2),
+                          "new_l": int(m.group(4)) if m.group(4) is not None else 1,
+                          "new_l_str": m.group(4),
+                          "tail": m.group(5),
+                          "body": h[m.end():],
+                          "raw": h,
+                      })
+              return parts[0], hunks
+
+          def harden_scripts_kallsyms_file(file_path):
+              src = file_path.read_text(encoding="utf-8", errors="replace")
+              orig = src
+              # Fix upstream SuSFS undeclared 'p' (WildKernels/GKI_KernelSU_SUSFS#366)
+              m_for = re.search(r"^([ \t]*)for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;", src, flags=re.MULTILINE)
+              if m_for:
+                  preceding = src[max(0, m_for.start() - 1200):m_for.start()]
+                  if not re.search(r"\*\s*p\s*;", preceding):
+                      p_decl = (
+                          "const char * const *p"
+                          if re.search(r"const\s+char\s*\*\s*(?:const\s+)?ksu_susfs_prefixes", src)
+                          else "char * const *p"
+                      )
+                      src, _ = re.subn(
+                          r"^([ \t]*)for\s*\(\s*p\s*=\s*ksu_susfs_prefixes\s*;",
+                          rf"\1for ({p_decl} = ksu_susfs_prefixes;",
+                          src,
+                          flags=re.MULTILINE,
+                      )
+              # Collision-free substring filter stripping susfs / ksu_ / finasu from compiled kallsyms
+              if 'strstr(name, "finasu")' not in src and "ksu_susfs_prefixes" in src:
+                  m_arr = re.search(r"(ksu_susfs_prefixes\s*\[\s*\]\s*=\s*\{)([^}]*)(\};)", src, flags=re.DOTALL)
+                  search_start = m_arr.end() if m_arr else 0
+                  m_use = re.search(r"ksu_susfs_prefixes", src[search_start:])
+                  assert m_use, "Could not locate ksu_susfs_prefixes loop in scripts/kallsyms.c"
+                  win_start = search_start + m_use.start()
+                  m_ret = re.search(r"return\s+true\s*;", src[win_start:win_start + 600])
+                  assert m_ret, "Could not locate return true; inside ksu_susfs_prefixes loop"
+                  ins_pos = win_start + m_ret.end()
+                  inject = (
+                      '\n\tif (strstr(name, "susfs") || strstr(name, "ksu_") || strstr(name, "finasu"))\n'
+                      '\t\treturn true;'
+                  )
+                  src = src[:ins_pos] + inject + src[ins_pos:]
+                  print("Hardened scripts/kallsyms.c with collision-free substring filter (susfs / ksu_ / finasu)")
+              if src != orig:
+                  file_path.write_text(src, encoding="utf-8")
+
+          def patch_kernel_makefile_scrub_config_gz(kmake_path):
+              src = kmake_path.read_text(encoding="utf-8", errors="replace")
+              if "filechk_clean_config" in src:
+                  return
+              pat = re.compile(
+                  r"^(\$\(obj\)/config_data:\s*\$\(KCONFIG_CONFIG\)\s*FORCE\s*\n)([ \t]*\$\(call\s+filechk,cat\))",
+                  flags=re.MULTILINE,
+              )
+              replacement = (
+                  "filechk_clean_config = grep -Ev 'CONFIG_(KSU|NOMOUNT)' $<\n\n"
+                  r"\1"
+                  "\t$(call filechk,clean_config)"
+              )
+              new_src, n = pat.subn(replacement, src, count=1)
+              assert n == 1, f"Could not locate $(obj)/config_data rule in {kmake_path}"
+              kmake_path.write_text(new_src, encoding="utf-8")
+              print("Patched kernel/Makefile to scrub CONFIG_KSU*/CONFIG_NOMOUNT* from /proc/config.gz")
+
+          def patch_services_hide_adbroot(services_path):
+              src = services_path.read_text(encoding="utf-8", errors="replace")
+              if '"adbroot"' in src:
+                  return
+              m_inc = re.search(r"^#include\s+", src, flags=re.MULTILINE)
+              assert m_inc, "Could not locate #include block in security/selinux/ss/services.c"
+              extra_incs = "".join(
+                  f"{inc}\n" for inc in ("#include <linux/cred.h>", "#include <linux/preempt.h>")
+                  if inc not in src
+              )
+              if extra_incs:
+                  src = src[:m_inc.start()] + extra_incs + src[m_inc.start():]
+              m_fn = re.search(r"(?:static\s+|noinline\s+|__used\s+)*int\s+string_to_context_struct\s*\([^)]*\)\s*\{", src)
+              assert m_fn, "Could not locate string_to_context_struct()"
+              fn_start = m_fn.start()
+              m_end = re.search(r"\n\}\s*\n", src[fn_start:])
+              assert m_end, "Could not find end of string_to_context_struct()"
+              fn_end = fn_start + m_end.start()
+              fn_body = src[fn_start:fn_end]
+              pat = re.compile(
+                  r"(?P<stmt>(?P<indent>[ \t]*)(?P<var>\w+)\s*=\s*(?:symtab_search|hashtab_search)\([^;]*p_types[^;]*,\s*(?P<name>\w+)\s*\);\s*\n"
+                  r"[ \t]*if\s*\([^\n]*!(?P=var)[^\n]*\)(?:[ \t]*\n[ \t]*goto\s+out;|[ \t]*\{[^}]*goto\s+out;\s*\}))"
+              )
+              m_type = pat.search(fn_body)
+              assert m_type, "Could not locate p_types lookup in string_to_context_struct()"
+              indent, tname = m_type.group("indent"), m_type.group("name")
+              inject = (
+                  f"{m_type.group('stmt')}\n"
+                  f"{indent}if (unlikely(in_task() && current_uid().val >= 10000 && !strcmp({tname}, \"adbroot\"))) {{\n"
+                  f"{indent}\trc = -EINVAL;\n"
+                  f"{indent}\tgoto out;\n"
+                  f"{indent}}}"
+              )
+              services_path.write_text(
+                  src[:fn_start] + fn_body[:m_type.start()] + inject + fn_body[m_type.end():] + src[fn_end:],
+                  encoding="utf-8",
+              )
+              print("Patched security/selinux/ss/services.c to hide adbroot from app UIDs (>= 10000)")
+
+          failed_upgrades = []
+
+          def reanchor_patch_block(fname, patch_block, repo_dir):
+              res = subprocess.run(
+                  ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward", "--fuzz=0"],
+                  input=patch_block.encode(), capture_output=True
+              )
+              if res.returncode == 0:
+                  return patch_block, "clean"
+              res_fuzz = subprocess.run(
+                  ["patch", "-d", repo_dir, "-p1", "--dry-run", "--forward", "--fuzz=3"],
+                  input=patch_block.encode(), capture_output=True
+              )
+              if res_fuzz.returncode == 0:
+                  subprocess.run(
+                      ["patch", "-d", repo_dir, "-p1", "--forward", "--fuzz=3", "--no-backup-if-mismatch"],
+                      input=patch_block.encode(), check=True
+                  )
+                  reanchored = subprocess.check_output(["git", "-C", repo_dir, "diff", "--", fname], text=True, errors="replace")
+                  subprocess.run(["git", "-C", repo_dir, "checkout", "--", fname], check=True)
+                  blocks = parse_uni_blocks(reanchored)
+                  if blocks:
+                      return blocks[0][1], "reanchored"
+              return None, res.stderr.decode(errors="replace").strip()
+
+          def hunk_change_sig(hunk_body):
+              return tuple(
+                  (l[0], l[1:].strip())
+                  for l in hunk_body.splitlines()
+                  if (l.startswith("+") and not l.startswith("+++")) or (l.startswith("-") and not l.startswith("---"))
+              )
+
+          def sync_hook_file_hunks(fname, base_block, old_block, new_block, repo_dir):
+              if not new_block or (old_block and old_block == new_block):
+                  return base_block
+              base_hdr, base_hunks = split_hunks(base_block)
+              _, old_hunks = split_hunks(old_block) if old_block else ("", [])
+              new_hdr, new_hunks = split_hunks(new_block)
+              old_bodies = {h["body"] for h in old_hunks}
+              old_sigs = {hunk_change_sig(h["body"]) for h in old_hunks}
+              base_bodies = {h["body"] for h in base_hunks}
+              base_sigs = {hunk_change_sig(h["body"]) for h in base_hunks}
+              kept_base, added = list(base_hunks), []
+
+              for nh in new_hunks:
+                  nh_sig = hunk_change_sig(nh["body"])
+                  if nh["body"] in old_bodies or nh["body"] in base_bodies or nh_sig in old_sigs or nh_sig in base_sigs:
+                      continue
+                  added_code = [
+                      l[1:].strip() for l in nh["body"].splitlines()
+                      if l.startswith("+") and not l.startswith("+++") and l[1:].strip()
+                  ]
+                  if added_code and all(line in base_block for line in added_code):
+                      continue
+                  overlapping_idx = [
+                      idx for idx, bh in enumerate(kept_base)
+                      if not (nh["old_s"] + nh["old_l"] <= bh["old_s"] or bh["old_s"] + bh["old_l"] <= nh["old_s"])
+                  ]
+                  single_diff = new_hdr + nh["raw"]
+                  if overlapping_idx:
+                      has_ksu_hook = any(re.search(r"\bksu_handle_|CONFIG_KSU\b", kept_base[idx]["raw"]) for idx in overlapping_idx)
+                      if not has_ksu_hook:
+                          reanchored_blk, status = reanchor_patch_block(fname, single_diff, repo_dir)
+                          if reanchored_blk:
+                              _, r_hunks = split_hunks(reanchored_blk)
+                              for idx in sorted(overlapping_idx, reverse=True):
+                                  kept_base.pop(idx)
+                              added.extend(r_hunks)
+                              continue
+                      failed_upgrades.append(f"{fname}: overlapping upstream hunk at line {nh['old_s']} collides with hook hunk")
+                      continue
+                  reanchored_blk, status = reanchor_patch_block(fname, single_diff, repo_dir)
+                  if reanchored_blk:
+                      _, r_hunks = split_hunks(reanchored_blk)
+                      added.extend(r_hunks)
+                  else:
+                      failed_upgrades.append(f"{fname}: new upstream hunk at line {nh['old_s']} failed ({status})")
+
+              if not added:
+                  return base_block
+              all_hunks = sorted(kept_base + added, key=lambda x: x["old_s"])
+              out, cum_delta = [base_hdr], 0
+              for h in all_hunks:
+                  new_s = h["old_s"] + cum_delta
+                  old_part = f"-{h['old_s']},{h['old_l']}" if h["old_l_str"] is not None else f"-{h['old_s']}"
+                  new_part = f"+{new_s},{h['new_l']}" if h["new_l_str"] is not None else f"+{new_s}"
+                  out.append(f"@@ {old_part} {new_part} @@{h['tail']}\n{h['body']}")
+                  cum_delta += (h["new_l"] - h["old_l"])
+              return "".join(out)
+
+          patch_rel = "kernel_patches/50_add_susfs_in_gki-android16-6.12.patch"
+          old_map, new_map = {}, {}
+          try:
+              new_map = dict(parse_uni_blocks(
+                  subprocess.check_output(["git", "-C", "susfs_latest", "show", f"HEAD:{patch_rel}"], text=True, errors="replace")
+              ))
+              if old_susfs_sha and old_susfs_sha != latest_susfs_sha:
+                  old_map = dict(parse_uni_blocks(
+                      subprocess.check_output(["git", "-C", "susfs_latest", "show", f"{old_susfs_sha}:{patch_rel}"], text=True, errors="replace")
+                  ))
+          except subprocess.CalledProcessError as e:
+              print(f"Warning: could not read {patch_rel} ({e})")
+
+          mi17_patch = ci_root / "configs" / "susfs" / "mi17_sm8850.patch"
+          mi17_blocks = parse_uni_blocks(mi17_patch.read_text(encoding="utf-8", errors="replace"))
+          assert len(mi17_blocks) >= 25, f"Expected >=25 blocks, got {len(mi17_blocks)}"
+
+          hook_files = {"fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c"}
+          prep_overlay_files = {"fs/Kconfig", "kernel/Makefile"}
+          kept_blocks, existing_fnames = [], set()
+          services_handled = False
+
+          for fname, block in mi17_blocks:
+              existing_fnames.add(fname)
+              if fname in prep_overlay_files:
+                  chosen = block
+                  if fname in new_map and old_map.get(fname) != new_map[fname]:
+                      upgraded, status = reanchor_patch_block(fname, new_map[fname], "kernel_prep")
+                      if upgraded:
+                          chosen = upgraded
+                      else:
+                          failed_upgrades.append(f"{fname}: upstream upgrade failed ({status})")
+                  subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"], input=chosen.encode(), check=True)
+                  continue
+              if fname == "scripts/kallsyms.c":
+                  chosen = block
+                  if fname in new_map and old_map.get(fname) != new_map[fname]:
+                      upgraded, status = reanchor_patch_block(fname, new_map[fname], "kernel_prep")
+                      if upgraded:
+                          chosen = upgraded
+                      else:
+                          failed_upgrades.append(f"{fname}: upstream upgrade failed ({status})")
+                  subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"], input=chosen.encode(), check=True)
+                  harden_scripts_kallsyms_file(pathlib.Path("kernel_prep/scripts/kallsyms.c"))
+                  continue
+              if fname == "security/selinux/ss/services.c":
+                  chosen = block
+                  if fname in new_map and old_map.get(fname) != new_map[fname]:
+                      upgraded, status = reanchor_patch_block(fname, new_map[fname], "kernel_prep")
+                      if upgraded:
+                          chosen = upgraded
+                      else:
+                          failed_upgrades.append(f"{fname}: upstream upgrade failed ({status})")
+                  subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"], input=chosen.encode(), check=True)
+                  patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+                  services_handled = True
+                  continue
+              if fname in hook_files:
+                  block = sync_hook_file_hunks(fname, block, old_map.get(fname, ""), new_map.get(fname, ""), "kernel_prep")
+                  kept_blocks.append([fname, block])
+                  continue
+              if fname in new_map and old_map.get(fname) != new_map[fname]:
+                  upgraded, status = reanchor_patch_block(fname, new_map[fname], "kernel_prep")
+                  if upgraded:
+                      block = upgraded
+                  else:
+                      failed_upgrades.append(f"{fname}: upstream upgrade failed ({status})")
+              if fname == "kernel/kallsyms.c" and '"susfs"' in block and '"finasu"' not in block:
+                  new_lines = []
+                  n_rep = 0
+                  repl = r'(strstr(\1, "susfs") || strstr(\1, "ksu_") || strstr(\1, "finasu"))'
+                  for line in block.splitlines(keepends=True):
+                      if line.startswith("+") and not line.startswith("+++"):
+                          line, c = re.subn(r'strstr\(([^,()]+),\s*"susfs"\)', repl, line)
+                          n_rep += c
+                      new_lines.append(line)
+                  if n_rep:
+                      block = "".join(new_lines)
+                      print(f"Extended kernel/kallsyms.c runtime hiding ({n_rep} site(s)) to cover susfs / ksu_ / finasu")
+              kept_blocks.append([fname, block])
+
+          if not services_handled:
+              patch_services_hide_adbroot(pathlib.Path("kernel_prep/security/selinux/ss/services.c"))
+
+          patch_kernel_makefile_scrub_config_gz(pathlib.Path("kernel_prep/kernel/Makefile"))
+
+          for fname, new_block in new_map.items():
+              if fname not in existing_fnames and fname not in old_map and fname not in hook_files:
+                  upgraded, status = reanchor_patch_block(fname, new_block, "kernel_prep")
+                  if upgraded:
+                      if fname == "scripts/kallsyms.c":
+                          subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"], input=upgraded.encode(), check=True)
+                          harden_scripts_kallsyms_file(pathlib.Path("kernel_prep/scripts/kallsyms.c"))
+                      elif fname in prep_overlay_files:
+                          subprocess.run(["patch", "-d", "kernel_prep", "-p1", "--forward", "--no-backup-if-mismatch"], input=upgraded.encode(), check=True)
+                      else:
+                          kept_blocks.append([fname, upgraded])
+                  else:
+                      failed_upgrades.append(f"{fname}: new upstream SuSFS file failed ({status})")
+
+          if failed_upgrades:
+              print("::error::Upstream SuSFS changed hunk(s) that could not be merged cleanly:")
+              for item in failed_upgrades:
+                  print(f"  - {item}")
+              if os.environ.get("STRICT_SUSFS_PARITY", "true").lower() == "true":
+                  raise SystemExit(1)
+
+          mi17_patch.write_text("".join(b[1] for b in kept_blocks), encoding="utf-8")
+          PYEOF
+          rm -rf susfs_latest
+
+          cd kernel_prep
+
+          # 3. Auto-prunable SuSFS fallback Kconfig file (zero external NoMount dependency)
+          python3 - << 'PYEOF'
+          import pathlib
+          cfgs = [c.strip() for c in pathlib.Path("/tmp/susfs_active_configs.txt").read_text().splitlines() if c.strip()]
+          finasu_syms_path = pathlib.Path("/tmp/finasu_kconfig_syms.txt")
+          finasu_syms = set(finasu_syms_path.read_text().splitlines()) if finasu_syms_path.exists() else set()
+          lines, added_syms = [], []
+          for cfg in cfgs:
+              sym = cfg.removeprefix("CONFIG_")
+              if sym == "KSU_SUSFS" or sym in finasu_syms:
+                  continue
+              added_syms.append(sym)
+              lines.append(f"# BEGIN_SUSFS_FALLBACK_{sym}\n")
+              lines.append(f"config {sym}\n")
+              lines.append(f'    bool "SUSFS {sym} (auto fallback)"\n')
+              lines.append("    default y\n")
+              lines.append(f"# END_SUSFS_FALLBACK_{sym}\n")
+          fb = pathlib.Path("fs/Kconfig.susfs_fallback")
+          fb.write_text("".join(lines), encoding="utf-8")
+          kcfg = pathlib.Path("fs/Kconfig")
+          ktxt = kcfg.read_text(encoding="utf-8", errors="replace")
+          if 'source "fs/Kconfig.susfs_fallback"' not in ktxt:
+              idx = ktxt.rfind("endmenu")
+              assert idx != -1, "Could not locate endmenu in fs/Kconfig"
+              kcfg.write_text(ktxt[:idx] + 'source "fs/Kconfig.susfs_fallback"\n\n' + ktxt[idx:], encoding="utf-8")
+          print(f"Added {len(added_syms)} auto-prunable SuSFS Kconfig fallback(s): {added_syms or 'NONE'}")
+          PYEOF
+
+          # 4. Copy private Manager cert metadata into scripts/
+          if [ -f /tmp/priv_keys/custom_manager_sig.json ]; then
+            cp -v /tmp/priv_keys/custom_manager_sig.json scripts/custom_manager_sig.json
+          fi
+
+          # 5. Pre-compile sync script: swap KernelSU -> FinaSU, silence SuSFS logs, lock private cert, dedupe Kconfig & log inline hooks
+          cat << 'EOF' > scripts/patch_finasu_and_susfs.py
+          #!/usr/bin/env python3
+          import json
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import sys
+
+          srctree = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else pathlib.Path(".").resolve()
+          ksu_dir = srctree / "KernelSU"
+          staged_finasu = pathlib.Path("/tmp/finasu_kernel_src")
+          sentinel = ksu_dir / ".finasu_swapped"
+
+          # 1. Atomically replace Kokuban's BakaSU KernelSU tree with staged full-history FinaSU tree
+          if staged_finasu.is_dir() and not sentinel.exists():
+              if ksu_dir.is_symlink() or ksu_dir.exists():
+                  if ksu_dir.is_symlink() or ksu_dir.is_file():
+                      ksu_dir.unlink()
+                  else:
+                      shutil.rmtree(ksu_dir)
+              shutil.copytree(staged_finasu, ksu_dir, symlinks=True)
+              drv_link = srctree / "drivers" / "kernelsu"
+              if drv_link.is_symlink() or drv_link.exists():
+                  if drv_link.is_symlink() or drv_link.is_file():
+                      drv_link.unlink()
+                  else:
+                      shutil.rmtree(drv_link)
+              os.symlink("../KernelSU/kernel", drv_link)
+              sentinel.write_text("ok\n", encoding="utf-8")
+              print(f"patch_finasu_and_susfs: swapped {ksu_dir} -> staged FinaSU tree")
+
+          assert (ksu_dir / "kernel").is_dir(), f"ERROR: {ksu_dir / 'kernel'} missing after FinaSU swap!"
+
+          # 2. Default SuSFS runtime logging to OFF in lockstep across all definitions & declarations
+          susfs_c = srctree / "fs" / "susfs.c"
+          if susfs_c.exists():
+              s_src = susfs_c.read_text(encoding="utf-8", errors="replace")
+              if re.search(
+                  r"DEFINE_STATIC_KEY_TRUE\s*\(\s*susfs_is_log_enabled\s*\)|\bsusfs_is_log_enabled\b[^;=\n]*=\s*(?:true|1)\s*;",
+                  s_src,
+              ):
+                  scan_dirs = [
+                      str(p) for p in (srctree / "fs", srctree / "include" / "linux", ksu_dir / "kernel")
+                      if p.exists()
+                  ]
+                  res = subprocess.run(["grep", "-rl", "susfs_is_log_enabled"] + scan_dirs, capture_output=True, text=True)
+                  for fpath_str in sorted(set(res.stdout.splitlines())):
+                      sf = pathlib.Path(fpath_str)
+                      if not sf.is_file():
+                          continue
+                      txt = sf.read_text(encoding="utf-8", errors="replace")
+                      new_txt = re.sub(r"\bDEFINE_STATIC_KEY_TRUE\s*\(\s*susfs_is_log_enabled\s*\)", "DEFINE_STATIC_KEY_FALSE(susfs_is_log_enabled)", txt)
+                      new_txt = re.sub(r"\bDECLARE_STATIC_KEY_TRUE\s*\(\s*susfs_is_log_enabled\s*\)", "DECLARE_STATIC_KEY_FALSE(susfs_is_log_enabled)", new_txt)
+                      new_txt = re.sub(r"\bstruct\s+static_key_true\s+susfs_is_log_enabled\b", "struct static_key_false susfs_is_log_enabled", new_txt)
+                      new_txt = re.sub(r"(\bsusfs_is_log_enabled\b[^;=\n]*=\s*)(?:true|1)(\s*;)", r"\1false\2", new_txt)
+                      if new_txt != txt:
+                          sf.write_text(new_txt, encoding="utf-8")
+                          print(f"patch_finasu_and_susfs: defaulted susfs_is_log_enabled to FALSE in {sf}")
+
+          # 3. Bind private Manager signing certificate AND lock out the public 0x02cc FolkSU slot
+          sig_json = srctree / "scripts" / "custom_manager_sig.json"
+          if sig_json.exists():
+              sig = json.loads(sig_json.read_text(encoding="utf-8"))
+              size_hex = sig["size_hex"]
+              sha256 = sig["sha256"].lower()
+              sha256_bytes = sig.get("sha256_bytes") or ", ".join(f"0x{sha256[i:i+2]}" for i in range(0, 64, 2))
+              sha256_c_esc = sig.get("sha256_c_esc") or "".join(f"\\x{sha256[i:i+2]}" for i in range(0, 64, 2))
+              first4_re = re.compile(r"\s*,\s*".join(f"0x{sha256[i:i+2]}" for i in range(0, 8, 2)), flags=re.IGNORECASE)
+              ksu_k = ksu_dir / "kernel"
+
+              def is_sig_present(text):
+                  tl = text.lower()
+                  return sha256 in tl or sha256_c_esc.lower() in tl or bool(first4_re.search(text))
+
+              already_bound = any(
+                  is_sig_present(f.read_text(encoding="utf-8", errors="replace"))
+                  for f in ksu_k.rglob("*")
+                  if f.is_file() and (f.suffix in {".c", ".h"} or f.name in {"Kbuild", "Makefile"})
+              )
+              if not already_bound:
+                  bound_sites = 0
+                  for mk_name in ("Kbuild", "Makefile"):
+                      mk = ksu_k / mk_name
+                      if not mk.exists():
+                          continue
+                      msrc = mk.read_text(encoding="utf-8", errors="replace")
+                      morig = msrc
+                      msrc, ns = re.subn(
+                          r"^([ \t]*(?:KSU_)?EXPECTED_(?:MANAGER_)?SIZE\s*[:?]?=\s*).*$",
+                          rf"\g<1>{size_hex}",
+                          msrc,
+                          flags=re.MULTILINE,
+                      )
+                      msrc, nh = re.subn(
+                          r"^([ \t]*(?:KSU_)?EXPECTED_(?:MANAGER_)?HASH\s*[:?]?=\s*).*$",
+                          rf"\g<1>{sha256}",
+                          msrc,
+                          flags=re.MULTILINE,
+                      )
+                      if ns and nh:
+                          bound_sites += 1
+                          print(f"patch_finasu_and_susfs: bound EXPECTED_SIZE/HASH in {mk}")
+                      elif mk_name == "Kbuild" and "KSU_EXPECTED_SIZE" in msrc and "KSU_EXPECTED_HASH" in msrc:
+                          msrc = f"KSU_EXPECTED_SIZE := {size_hex}\nKSU_EXPECTED_HASH := {sha256}\n" + msrc
+                          bound_sites += 1
+                          print(f"patch_finasu_and_susfs: prepended KSU_EXPECTED_SIZE/HASH in {mk}")
+                      if msrc != morig:
+                          mk.write_text(msrc, encoding="utf-8")
+
+                  int_pat = r"(?:0x[0-9a-fA-F]+|\d+)[uUlL]*"
+                  hex64_pat = r'"[0-9a-fA-F]{64}"'
+                  byte32_pat = r"(?:(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){31}(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,?"
+                  for sf in sorted(ksu_k.rglob("*sign*.[ch]")):
+                      stext = sf.read_text(encoding="utf-8", errors="replace")
+                      sorig = stext
+                      stext, n_pub = re.subn(
+                          rf"(\{{[^{{}}]*?\b)(?:0x0?2[cC][cC]|716)[uUlL]*(\b[^{{}}]*?){hex64_pat}([^{{}}]*?\}})",
+                          rf'\g<1>{size_hex}\g<2>"{sha256}"\g<3>',
+                          stext,
+                          flags=re.DOTALL,
+                      )
+                      if n_pub:
+                          bound_sites += n_pub
+                          print(f"patch_finasu_and_susfs: replaced public 0x02cc FolkSU cert slot in {sf} ({n_pub} site(s))")
+                      elif bound_sites < 1:
+                          for rx, repl in [
+                              (re.compile(rf"(\{{[^{{}}]*?\b){int_pat}(\b[^{{}}]*?){hex64_pat}([^{{}}]*?\}})", re.DOTALL), rf'\g<1>{size_hex}\g<2>"{sha256}"\g<3>'),
+                              (re.compile(rf"(\{{[^{{}}]*?\b){int_pat}(\b[^{{}}]*?\{{\s*){byte32_pat}(\s*\}}[^{{}}]*?\}})", re.DOTALL), rf"\g<1>{size_hex}\g<2>{sha256_bytes}\g<3>"),
+                          ]:
+                              stext_new, n_m = rx.subn(repl, stext, count=1)
+                              if n_m:
+                                  stext = stext_new
+                                  bound_sites += 1
+                                  print(f"patch_finasu_and_susfs: bound signature struct in {sf}")
+                                  break
+                      if stext != sorig:
+                          sf.write_text(stext, encoding="utf-8")
+
+                  assert bound_sites >= 1, f"ERROR: Failed to bind private Manager cert ({size_hex}/{sha256}) into {ksu_k}!"
+
+          # 4. Prune duplicate SuSFS Kconfig fallbacks already declared by FinaSU and clean driver version strings
+          fb = srctree / "fs" / "Kconfig.susfs_fallback"
+          if fb.exists():
+              fb_text = fb.read_text(encoding="utf-8", errors="replace")
+              finasu_kconfigs = "\n".join(
+                  kc.read_text(encoding="utf-8", errors="replace")
+                  for kc in (ksu_dir / "kernel").rglob("Kconfig*") if kc.is_file()
+              )
+              for sym in re.findall(r"^# BEGIN_SUSFS_FALLBACK_([A-Z0-9_]+)$", fb_text, flags=re.MULTILINE):
+                  if re.search(rf"^\s*config\s+{re.escape(sym)}\b", finasu_kconfigs, flags=re.MULTILINE):
+                      fb_text = re.sub(
+                          rf"# BEGIN_SUSFS_FALLBACK_{re.escape(sym)}.*?# END_SUSFS_FALLBACK_{re.escape(sym)}\n?",
+                          "",
+                          fb_text,
+                          flags=re.DOTALL,
+                      )
+                  else:
+                      for mk in (ksu_dir / "kernel" / "Kbuild", ksu_dir / "kernel" / "Makefile"):
+                          if mk.exists():
+                              mt = mk.read_text(encoding="utf-8", errors="replace")
+                              if f"CONFIG_{sym}" not in mt:
+                                  mk.write_text(mt + f"\nccflags-y += -DCONFIG_{sym}=1\n", encoding="utf-8")
+              fb.write_text(fb_text, encoding="utf-8")
+
+          for mk in (ksu_dir / "kernel" / "Kbuild", ksu_dir / "kernel" / "Makefile"):
+              if mk.exists():
+                  mt = mk.read_text(encoding="utf-8", errors="replace")
+                  new_mt = mt.replace("--dirty", "").replace("-dirty", "")
+                  new_mt = new_mt.replace("KokubanKernel@BakaSU", "XtinctionKernel").replace("KokubanKernel", "XtinctionKernel")
+                  if new_mt != mt:
+                      mk.write_text(new_mt, encoding="utf-8")
+
+          # 5. Diagnostic summary of inline ksu_handle_* hooks present in kernel tree (for SUSFS Inline mode)
+          hook_files = ("fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c")
+          found_hooks = {}
+          for rel in hook_files:
+              p = srctree / rel
+              if p.exists():
+                  hits = sorted(set(re.findall(r"\bksu_handle_[A-Za-z0-9_]+\b", p.read_text(encoding="utf-8", errors="replace"))))
+                  if hits:
+                      found_hooks[rel] = hits
+          print(f"patch_finasu_and_susfs: detected inline hook call sites -> {found_hooks}")
+          EOF
+          chmod +x scripts/patch_finasu_and_susfs.py
+
+          # 6. Hook arch/arm64/Makefile to enforce stock AOSP identity and run fail-fast FinaSU sync
+          cat << 'EOF' >> arch/arm64/Makefile
+
+          # Force stock AOSP build identity in /proc/version regardless of CI wrapper overrides
+          override export KBUILD_BUILD_USER := build-user
+          override export KBUILD_BUILD_HOST := build-host
+
+          # Swap KernelSU -> FinaSU, lock private cert, silence SuSFS logs & dedupe Kconfig before Kbuild evaluates
+          _SYNC_FINASU_SUSFS := $(shell if [ -f "$(srctree)/scripts/patch_finasu_and_susfs.py" ]; then \
+            python3 "$(srctree)/scripts/patch_finasu_and_susfs.py" "$(srctree)" >&2 || echo "PATCH_FINASU_FAILED"; \
+          fi)
+          ifneq ($(findstring PATCH_FINASU_FAILED,$(_SYNC_FINASU_SUSFS)),)
+          $(error patch_finasu_and_susfs.py failed; aborting build early)
+          endif
+          EOF
+
+          if [ "$REQUIRE_PREINIT" = "true" ]; then
+            echo "override export KSU_REQUIRE_PREINIT := 1" >> arch/arm64/Makefile
+          fi
+
+          # 7. Append FinaSU + SuSFS + Magic Mount + SUSFS Inline flags to gki_defconfig
+          #    (Keep stock GKI CONFIG_KPROBES untouched to avoid vendor module / KMI panics;
+          #     CONFIG_KSU_HOOK_SUSFS_INLINE=y ensures FinaSU itself registers zero kprobes)
+          {
+            echo "CONFIG_KSU=y"
+            echo "# CONFIG_KSU_DEBUG is not set"
+            echo "# CONFIG_KSU_SUSFS_DEBUG is not set"
+            echo "CONFIG_THREAD_INFO_IN_TASK=y"
+            echo "CONFIG_HEADERS_INSTALL=y"
+            sed 's/$/=y/' /tmp/susfs_active_configs.txt
+            if [ "$USE_SUSFS_INLINE" = "true" ]; then
+              echo "CONFIG_KSU_HOOK_SUSFS_INLINE=y"
+            fi
+          } >> arch/arm64/configs/gki_defconfig
+
+          # 8. Stage combined changes into mi17_sm8850.patch and verify 0 duplicate file blocks
+          find . \( -name "*.orig" -o -name "*.rej" \) -delete
+          git add fs/Kconfig fs/Kconfig.susfs_fallback kernel/Makefile scripts/kallsyms.c scripts/patch_finasu_and_susfs.py security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
+          [ -f scripts/custom_manager_sig.json ] && git add scripts/custom_manager_sig.json
+          echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
+          git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
+          cd ..
+          rm -rf kernel_prep
+
+          python3 - << 'PYEOF'
+          import re
+          with open("ci_center/configs/susfs/mi17_sm8850.patch", "r", encoding="utf-8") as f:
+              patch_text = f.read()
+          files = [m.group(1).strip() for m in re.finditer(r"^--- a/([^\t\r\n]+)", patch_text, flags=re.MULTILINE)]
+          dups = [x for x in set(files) if files.count(x) > 1]
+          print(f"Verified {len(files)} file blocks in mi17_sm8850.patch ({len(dups)} duplicates)")
+          assert not dups, f"Duplicate files in patch: {dups}"
+          assert "filechk_clean_config" in patch_text, "Missing kernel/Makefile /proc/config.gz scrub hunk!"
+          PYEOF
+
+      - name: Configure Git auth for fork
+        run: |
+          git config --global \
+            url."https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${FORK_REPO}".insteadOf \
+            "https://github.com/${FORK_REPO}"
+
+      - name: Build Kernel via Kokuban CI Center (with FinaSU swap hook)
+        working-directory: ci_center
+        run: |
+          chmod +x ./kokuban
+          ./kokuban build mi17_sm8850 bakasu bakasu \
+            --with-susfs \
+            --no-bbg \
+            --no-hybridmount \
+            --local-root "$GITHUB_WORKSPACE/kokuban-work"
+
+      - name: Dump Build Failure Tail (Diagnostics)
+        if: failure()
+        run: |
+          LOG_FILE=$(find "$GITHUB_WORKSPACE/kokuban-work/logs" -type f -name "*.log" -print -quit 2>/dev/null || true)
+          if [ -n "$LOG_FILE" ]; then
+            echo "=== Last 140 lines of $LOG_FILE ==="
+            tail -n 140 "$LOG_FILE"
+          else
+            echo "No kokuban build log found under $GITHUB_WORKSPACE/kokuban-work/logs"
+          fi
+
+      - name: Collect Kernel ZIP, Audit Max Stealth & FinaSU Parity, and Finalize Bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifact_out"
+
+          # 1. Verify exact FinaSU commit compiled
+          KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" -print -quit)
+          [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ] || { echo "ERROR: KernelSU git repo missing under kokuban-work!"; exit 1; }
+          EXPECTED_SHA=$(tr -d '\r\n ' < /tmp/finasu_expected_sha.txt)
+          ACTUAL_SHA=$(git -C "$KSU_DIR" rev-parse HEAD)
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: Compiled KernelSU SHA ($ACTUAL_SHA) != staged FinaSU SHA ($EXPECTED_SHA)!"
+            exit 1
+          fi
+          COUNT=$(git -C "$KSU_DIR" rev-list --count HEAD)
+          KSU_VER=$((30000 + COUNT))
+          echo "Verified compiled FinaSU version code: $KSU_VER ($(git -C "$KSU_DIR" log -1 --oneline))"
+
+          # 2. Verify FinaSU native SELinux hiding hook presence in selinuxfs.c & UID-guarded adbroot hiding in services.c
+          SELFS_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/security/selinux/selinuxfs.c" -print -quit)
+          if [ -n "$SELFS_C" ]; then
+            if grep -q "handle_sel_write_access" "$SELFS_C"; then
+              echo "Verified security/selinux/selinuxfs.c retains handle_sel_write_access -> FinaSU SELinux hiding unlocked"
+            else
+              echo "::warning::handle_sel_write_access not found in $SELFS_C; FinaSU Manager SELinux hiding toggle may be disabled"
+            fi
+          fi
+          SERVICES_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/security/selinux/ss/services.c" -print -quit)
+          if [ -n "$SERVICES_C" ]; then
+            grep -q '"adbroot"' "$SERVICES_C" && grep -q 'current_uid().val >= 10000' "$SERVICES_C" \
+              || { echo "ERROR: UID-guarded adbroot hiding missing from $SERVICES_C!"; exit 1; }
+            echo "Verified security/selinux/ss/services.c hides adbroot for app UIDs (>= 10000)"
+          fi
+
+          # 3. Verify BRENE compile-time kallsyms hardening (susfs / ksu_ / finasu)
+          SCRIPTS_KSYM=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/scripts/kallsyms.c" -print -quit)
+          if [ -n "$SCRIPTS_KSYM" ] && grep -q "ksu_susfs_prefixes" "$SCRIPTS_KSYM"; then
+            grep -q 'strstr(name, "finasu")' "$SCRIPTS_KSYM" && grep -q 'strstr(name, "ksu_")' "$SCRIPTS_KSYM" \
+              || { echo "ERROR: scripts/kallsyms.c missing collision-free substring hardening!"; exit 1; }
+            echo "Verified scripts/kallsyms.c hardened (susfs / ksu_ / finasu)"
+          fi
+
+          # 4. Verify silent-by-default SuSFS logging (zero early-boot dmesg leak)
+          SUSFS_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/fs/susfs.c" -print -quit)
+          if [ -n "$SUSFS_C" ]; then
+            if grep -Eq 'DEFINE_STATIC_KEY_TRUE\s*\(\s*susfs_is_log_enabled\s*\)|susfs_is_log_enabled[^;=\n]*=\s*(true|1)\s*;' "$SUSFS_C"; then
+              echo "ERROR: fs/susfs.c still defaults susfs_is_log_enabled to TRUE!"
+              exit 1
+            fi
+            echo "Verified fs/susfs.c runtime logging defaults OFF"
+          fi
+
+          # 5. Verify Private Manager certificate bound into FinaSU KernelSU/kernel/
+          if [ "$BUILD_PRIVATE_MANAGER" = "true" ] && [ -f /tmp/priv_keys/custom_manager_sig.json ]; then
+            python3 - "$KSU_DIR/kernel" /tmp/priv_keys/custom_manager_sig.json << 'PYEOF'
+          import json, pathlib, re, sys
+          ksu_k = pathlib.Path(sys.argv[1])
+          sig = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+          sha256 = sig["sha256"].lower()
+          sha256_c_esc = sig.get("sha256_c_esc", "").lower()
+          first4_re = re.compile(r"\s*,\s*".join(f"0x{sha256[i:i+2]}" for i in range(0, 8, 2)), re.IGNORECASE)
+          matched = []
+          for f in ksu_k.rglob("*"):
+              if f.is_file() and (f.suffix in {".c", ".h"} or f.name in {"Kbuild", "Makefile"}):
+                  txt = f.read_text(encoding="utf-8", errors="replace")
+                  tl = txt.lower()
+                  if sha256 in tl or (sha256_c_esc and sha256_c_esc in tl) or first4_re.search(txt):
+                      matched.append(str(f))
+          assert matched, f"ERROR: Private Manager cert ({sha256}) NOT found in compiled {ksu_k}!"
+          print(f"Verified private FinaSU Manager cert ({sha256}) locked in: {matched}")
+          PYEOF
+          fi
+
+          # 6. Verify VINTF-valid scrubbed /proc/config.gz with ZERO KSU/NOMOUNT leaks
+          CFG_GZ=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/kernel/config_data.gz" -print -quit)
+          if [ -n "$CFG_GZ" ]; then
+            zcat "$CFG_GZ" > /tmp/config_data_check.txt
+            if grep -Eq 'CONFIG_(KSU|NOMOUNT)' /tmp/config_data_check.txt; then
+              echo "ERROR: CONFIG_KSU or CONFIG_NOMOUNT leaked into kernel/config_data.gz!"
+              exit 1
+            fi
+            grep -q '^CONFIG_ARM64=y$' /tmp/config_data_check.txt || { echo "ERROR: kernel/config_data.gz corrupt!"; exit 1; }
+            rm -f /tmp/config_data_check.txt
+            echo "Verified kernel/config_data.gz is VINTF-valid with ZERO CONFIG_KSU/CONFIG_NOMOUNT entries"
+          fi
+
+          # 7. Verify stock AOSP build identity, zero BBG/debug, Magic Mount flag, & SUSFS Inline active
+          COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" -print -quit)
+          if [ -n "$COMPILE_H" ]; then
+            grep -Eq 'LINUX_COMPILE_BY[[:space:]]+"build-user"' "$COMPILE_H" && \
+            grep -Eq 'LINUX_COMPILE_HOST[[:space:]]+"build-host"' "$COMPILE_H" \
+              || { echo "ERROR: Kernel build identity is not build-user@build-host!"; exit 1; }
+            echo "Verified stock AOSP build identity: build-user@build-host"
+          fi
+
+          BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" -print -quit)
+          if [ -n "$BUILD_CFG" ]; then
+            echo "=== Compiled FinaSU / SuSFS / Stealth flags ==="
+            grep -E '^(# )?CONFIG_(KSU|KSU_DEBUG|KSU_SUSFS_DEBUG|KSU_HOOK_SUSFS_INLINE|KSU_SUSFS|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
+            if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD|NOMOUNT|KSU_DEBUG|KSU_SUSFS_DEBUG)=y|^CONFIG_LSM=.*baseband_guard' "$BUILD_CFG"; then
+              echo "ERROR: Baseband-Guard, external NoMount, or KSU/SuSFS debug flag leaked into .config!"
+              exit 1
+            fi
+            grep -q '^CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y$' "$BUILD_CFG" \
+              || { echo "ERROR: CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y missing from .config (required for Folk-Mount stealth)!"; exit 1; }
+            echo "Verified CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y enabled for Folk-Mount"
+            if [ "$USE_SUSFS_INLINE" = "true" ]; then
+              grep -q '^CONFIG_KSU_HOOK_SUSFS_INLINE=y$' "$BUILD_CFG" \
+                || { echo "ERROR: use_susfs_inline=true requested, but CONFIG_KSU_HOOK_SUSFS_INLINE=y not active in .config!"; exit 1; }
+              echo "Verified CONFIG_KSU_HOOK_SUSFS_INLINE=y enabled (zero-kprobe ARM64 direct inline backend)"
+            fi
+          fi
+
+          # 8. Strict SuSFS Kconfig parity audit (including HAS_MAGIC_MOUNT)
+          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" -print -quit)
+          SUSFS_VER="latest"
+          if [ -n "$SUSFS_H" ]; then
+            SUSFS_VER=$(grep -m1 -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" || echo "latest")
+          fi
+          if [ -n "$BUILD_CFG" ] && [ -n "$SUSFS_H" ]; then
+            KERNEL_ROOT=$(dirname "$(dirname "$(dirname "$SUSFS_H")")")
+            python3 - "$KERNEL_ROOT" "$BUILD_CFG" << 'PYEOF'
+          import os, pathlib, re, sys
+          strict = os.environ.get("STRICT_SUSFS_PARITY", "true").lower() == "true"
+          kroot = pathlib.Path(sys.argv[1])
+          cfg_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+          enabled = set(re.findall(r"^(CONFIG_KSU_SUSFS_[A-Z0-9_]+)=y$", cfg_text, flags=re.MULTILINE))
+          excluded = {"CONFIG_KSU_SUSFS_SUS_SU", "CONFIG_KSU_SUSFS_DEBUG"}
+          guard_re = re.compile(r"(?:#\s*(?:ifdef|ifndef)\s+|defined\s*\(\s*|IS_ENABLED\s*\(\s*)(CONFIG_KSU_SUSFS_[A-Z0-9_]+)")
+          src_cfgs = {"CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT"}
+          for rel in ("fs/susfs.c", "include/linux/susfs.h", "include/linux/susfs_def.h"):
+              p = kroot / rel
+              if p.exists():
+                  for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                      if line.lstrip().startswith(("-", "//", "/*", "*")):
+                          continue
+                      for m in guard_re.finditer(line):
+                          if m.group(1) not in excluded:
+                              src_cfgs.add(m.group(1))
+          missing = sorted(src_cfgs - enabled)
+          print(f"SuSFS configs enabled in .config: {len(enabled)}")
+          if missing:
+              print(f"::error::Missing active SuSFS Kconfig option(s) in .config: {missing}")
+              if strict:
+                  sys.exit(1)
+          PYEOF
+          fi
+
+          # 9. Package final AnyKernel3 ZIP & FinaSU Manager APK
+          APP_TAG=$([ "$BUILD_PRIVATE_MANAGER" = "true" ] && echo "PrivateMgr" || echo "PublicMgr")
+          HOOK_TAG=$([ "$USE_SUSFS_INLINE" = "true" ] && echo "Inline" || echo "TP")
+          FINASU_SRC_TAG=$(jq -r '.source // "HEAD"' /tmp/finasu_official/finasu_meta.json 2>/dev/null || echo "HEAD")
+          SUSFS_SHORT_SHA=$(jq -r '.short_sha // ""' /tmp/susfs_meta.json 2>/dev/null || true)
+          SUSFS_TAG="${SUSFS_VER}${SUSFS_SHORT_SHA:+-$SUSFS_SHORT_SHA}"
+
+          KERNEL_ZIP=$(find "$GITHUB_WORKSPACE/kokuban-work/artifacts" -type f -name "*.zip" -print -quit)
+          [ -n "$KERNEL_ZIP" ] || { echo "ERROR: No compiled kernel ZIP found!"; exit 1; }
+          cp -v "$KERNEL_ZIP" "$GITHUB_WORKSPACE/artifact_out/XtinctionKernel-FinaSU-${KSU_VER}-${FINASU_SRC_TAG}-SuSFS-${SUSFS_TAG}-${HOOK_TAG}-${APP_TAG}-FolkMount.zip"
+
+          if [ "$BUILD_PRIVATE_MANAGER" != "true" ]; then
+            cp -v /tmp/finasu_official/official_manager.apk "$GITHUB_WORKSPACE/artifact_out/FinaSU-Manager-${KSU_VER}-${FINASU_SRC_TAG}-arm64-v8a.apk"
+          fi
+
+          ls -lh "$GITHUB_WORKSPACE/artifact_out"
+
+      - name: Upload Kernel ZIP & FinaSU Manager Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: XtinctionKernel-FinaSU-Stealth-Bundle
+          if-no-files-found: error
+          path: |
+            artifact_out/*.zip
+            artifact_out/*.apk
