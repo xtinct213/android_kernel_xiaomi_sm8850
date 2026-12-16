@@ -33,6 +33,16 @@ on:
         required: false
         default: true
         type: boolean
+      susfs_commit:
+        description: "Optional SuSFS commit SHA or ref on gki-android16-6.12 to pin (blank = latest HEAD)"
+        required: false
+        default: ""
+        type: string
+      bakasu_commit:
+        description: "Optional BakaSU commit SHA or ref to pin for Manager and kernel (blank = latest main)"
+        required: false
+        default: ""
+        type: string
 
 env:
   FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
@@ -44,6 +54,8 @@ env:
   USE_NOMOUNT_DEV: ${{ inputs.use_nomount_dev == true && 'true' || 'false' }}
   MIN_SUSFS_VERSION: ${{ inputs.min_susfs_version || '' }}
   STRICT_SUSFS_PARITY: ${{ inputs.strict_susfs_parity == false && 'false' || 'true' }}
+  SUSFS_COMMIT: ${{ inputs.susfs_commit || '' }}
+  BAKASU_COMMIT: ${{ inputs.bakasu_commit || '' }}
 
 jobs:
   build-kernel:
@@ -123,6 +135,11 @@ jobs:
 
           # 3. Clone BakaSU (full commit graph via treeless clone so git rev-list versionCode is accurate)
           git clone --filter=blob:none -b main https://github.com/Baka-SU/BakaSU.git bakasu_app
+          if [ -n "${BAKASU_COMMIT:-}" ]; then
+            echo "Pinning Private BakaSU Manager source to commit/ref: ${BAKASU_COMMIT}"
+            git -C bakasu_app cat-file -e "${BAKASU_COMMIT}^{commit}" 2>/dev/null || git -C bakasu_app fetch origin "${BAKASU_COMMIT}"
+            git -C bakasu_app checkout "${BAKASU_COMMIT}"
+          fi
           COUNT=$(git -C bakasu_app rev-list --count HEAD)
           APP_VER=$((30000 + COUNT))
           echo "Building Private BakaSU Manager v${APP_VER} ($(git -C bakasu_app log -1 --oneline))"
@@ -277,10 +294,11 @@ jobs:
 
           VERIFY_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK")
           echo "$VERIFY_OUT"
-          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" <<< "$VERIFY_OUT"
-          grep -q "Verified using v3 scheme (APK Signature Scheme v3): false" <<< "$VERIFY_OUT"
-
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK"
+          grep -Eq "v2 scheme.*:[[:space:]]*true" <<< "$VERIFY_OUT"
+          if grep -Eq "v3 scheme.*:[[:space:]]*true" <<< "$VERIFY_OUT"; then
+            echo "ERROR: APK unexpectedly verified with Signature Scheme v3!"
+            exit 1
+          fi
           python3 -c 'import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); assert "lib/arm64-v8a/libksud.so" in z.namelist(), "lib/arm64-v8a/libksud.so missing from signed APK!"' "$OUT_APK"
           echo "Verified lib/arm64-v8a/libksud.so is packaged inside $OUT_APK"
           if [ -x "$BUILD_TOOLS/aapt2" ]; then
@@ -455,19 +473,35 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center.git ci_center
 
-          # 1a. Fetch latest SuSFS commit from simonpunk/susfs4ksu (gki-android16-6.12)
+          # 1a. Fetch SuSFS from simonpunk/susfs4ksu (gki-android16-6.12), optionally pinned to SUSFS_COMMIT
           git clone -b gki-android16-6.12 https://gitlab.com/simonpunk/susfs4ksu.git susfs_latest
+          if [ -n "${SUSFS_COMMIT:-}" ]; then
+            echo "Pinning SuSFS (gki-android16-6.12) to commit/ref: ${SUSFS_COMMIT}"
+            git -C susfs_latest cat-file -e "${SUSFS_COMMIT}^{commit}" 2>/dev/null || git -C susfs_latest fetch origin "${SUSFS_COMMIT}"
+            git -C susfs_latest checkout "${SUSFS_COMMIT}"
+          fi
           SUSFS_LATEST_SHA=$(git -C susfs_latest rev-parse HEAD)
           SUSFS_SHORT_SHA=$(git -C susfs_latest rev-parse --short=7 HEAD)
           SUSFS_COMMIT_INFO=$(git -C susfs_latest log -1 --format="%h (%cs) %s")
-          echo "Upstream SuSFS gki-android16-6.12 HEAD: $SUSFS_COMMIT_INFO"
+          echo "Target SuSFS gki-android16-6.12 commit: $SUSFS_COMMIT_INFO"
 
-          # 1b. Sparse-checkout BakaSU kernel/ (preserves full commit graph + allows pre-build ioctl/Kconfig audit)
+          # 1b. Sparse-checkout BakaSU kernel/ (preserves full commit graph + allows pre-build ioctl/Kconfig audit),
+          #     optionally pinned to BAKASU_COMMIT
           git clone --filter=blob:none --no-checkout -b main https://github.com/Baka-SU/BakaSU.git bakasu_latest
-          BAKASU_LATEST_SHA=$(git -C bakasu_latest rev-parse HEAD)
           git -C bakasu_latest sparse-checkout init --cone
           git -C bakasu_latest sparse-checkout set kernel
-          git -C bakasu_latest checkout
+          if [ -n "${BAKASU_COMMIT:-}" ]; then
+            echo "Pinning BakaSU kernel target to commit/ref: ${BAKASU_COMMIT}"
+            git -C bakasu_latest cat-file -e "${BAKASU_COMMIT}^{commit}" 2>/dev/null || git -C bakasu_latest fetch origin "${BAKASU_COMMIT}"
+            git -C bakasu_latest checkout "${BAKASU_COMMIT}"
+          else
+            git -C bakasu_latest checkout
+          fi
+          BAKASU_LATEST_SHA=$(git -C bakasu_latest rev-parse HEAD)
+          echo "Target BakaSU commit: $(git -C bakasu_latest log -1 --format='%h (%cs) %s')"
+          if [ -n "${BAKASU_COMMIT:-}" ]; then
+            printf '%s\n' "$BAKASU_LATEST_SHA" > /tmp/bakasu_pin_commit.txt
+          fi
 
           # 1c. Fail-fast preflight: verify SuSFS version floor, extract active Kconfig flags, and audit BakaSU ioctl parity
           SUSFS_LATEST_SHA="$SUSFS_LATEST_SHA" SUSFS_SHORT_SHA="$SUSFS_SHORT_SHA" SUSFS_COMMIT_INFO="$SUSFS_COMMIT_INFO" python3 - << 'PYEOF'
@@ -514,7 +548,7 @@ jobs:
           for src_f in (susfs_h, def_h, susfs_c):
               if src_f.exists():
                   for line in src_f.read_text(encoding="utf-8", errors="replace").splitlines():
-                      if line.lstrip().startswith(("-", "//", "/*")):
+                      if line.lstrip().startswith(("-", "//", "/*", "*")):
                           continue
                       for m in guard_re.finditer(line):
                           flag = m.group(1)
@@ -599,6 +633,8 @@ jobs:
                       revs.extend(collect_revs(item, key_substr, in_scope))
               return revs
 
+          pin_bakasu = bool(os.environ.get("BAKASU_COMMIT", "").strip())
+
           def upgrade_bakasu_refs_in_node(obj, in_scope=False):
               changed = False
               if isinstance(obj, dict):
@@ -607,7 +643,11 @@ jobs:
                       scope = in_scope or ("bakasu" in kl) or ("ksu" in kl)
                       if scope and kl in ("revision", "rev", "commit", "sha", "ref", "tag") and isinstance(v, str):
                           val = v.strip()
-                          if is_git_commit("bakasu_latest", val) and val != latest_bakasu_sha:
+                          if pin_bakasu and val != latest_bakasu_sha:
+                              obj[k] = latest_bakasu_sha
+                              changed = True
+                              print(f"Pinned mi17_sm8850 BakaSU ref ({k}): {val} -> {latest_bakasu_sha}")
+                          elif is_git_commit("bakasu_latest", val) and val != latest_bakasu_sha:
                               obj[k] = latest_bakasu_sha
                               changed = True
                               print(f"Upgraded mi17_sm8850 BakaSU commit ({k}): {val} -> {latest_bakasu_sha}")
@@ -1343,9 +1383,12 @@ jobs:
           print(f"Added {len(added_syms)} auto-prunable SuSFS Kconfig fallback(s) to fs/nomount/Kconfig: {added_syms or 'NONE'}")
           PYEOF
 
-          # 5a. Copy public cert metadata for private Manager binding if built
+          # 5a. Copy public cert metadata (and optional BakaSU commit pin) into scripts/
           if [ -f /tmp/priv_keys/custom_manager_sig.json ]; then
             cp -v /tmp/priv_keys/custom_manager_sig.json scripts/custom_manager_sig.json
+          fi
+          if [ -f /tmp/bakasu_pin_commit.txt ]; then
+            cp -v /tmp/bakasu_pin_commit.txt scripts/bakasu_pin_commit.txt
           fi
 
           # 5b. Patch BakaSU (selinux_hide_auto.c + private Manager signature) & silent-by-default SuSFS logging
@@ -1362,8 +1405,14 @@ jobs:
           susfs_c = srctree / "fs" / "susfs.c"
 
           # 1. Patch BakaSU's native selinux_hide_auto.c (UID >= 10000 guarded adbroot & shell -> su masking)
+          #    Fail fast if upstream BakaSU moved or removed selinux_hide_auto.c
           auto_c = ksu_dir / "kernel" / "feature" / "selinux_hide" / "selinux_hide_auto.c"
-          if auto_c.exists():
+          if not auto_c.exists():
+              found = [str(p) for p in ksu_dir.rglob("*selinux_hide*")] if ksu_dir.exists() else []
+              raise FileNotFoundError(
+                  f"Expected BakaSU native selinux_hide_auto.c not found at {auto_c} (found: {found})"
+              )
+          if True:
               src = auto_c.read_text(encoding="utf-8", errors="replace")
               changed = False
 
@@ -1698,8 +1747,18 @@ jobs:
           override export KBUILD_BUILD_USER := build-user
           override export KBUILD_BUILD_HOST := build-host
 
-          # Sync BakaSU (selinux_hide_auto.c + private Manager cert + dynamic SuSFS flags) & silent SuSFS log default
+          # Sync BakaSU (optional commit pin + selinux_hide_auto.c + private Manager cert + dynamic SuSFS flags) & silent SuSFS log default
           _SYNC_BAKASU_SUSFS := $(shell if [ -d "$(srctree)/KernelSU" ]; then \
+            if [ -f "$(srctree)/scripts/bakasu_pin_commit.txt" ] && [ -d "$(srctree)/KernelSU/.git" ]; then \
+              PIN_SHA=$$(tr -d '\r\n ' < "$(srctree)/scripts/bakasu_pin_commit.txt"); \
+              CUR_SHA=$$(git -C "$(srctree)/KernelSU" rev-parse HEAD 2>/dev/null || true); \
+              if [ -n "$$PIN_SHA" ] && [ "$$CUR_SHA" != "$$PIN_SHA" ]; then \
+                echo "Pinning KernelSU working tree ($$CUR_SHA) -> $$PIN_SHA" >&2; \
+                (git -C "$(srctree)/KernelSU" cat-file -e "$${PIN_SHA}^{commit}" 2>/dev/null || \
+                 git -C "$(srctree)/KernelSU" fetch origin "$$PIN_SHA" >&2) && \
+                git -C "$(srctree)/KernelSU" checkout --force "$$PIN_SHA" >&2 || echo "PATCH_BAKASU_FAILED"; \
+              fi; \
+            fi; \
             if [ -f "$(srctree)/scripts/patch_bakasu_selinux_hide.py" ]; then \
               python3 "$(srctree)/scripts/patch_bakasu_selinux_hide.py" "$(srctree)" >&2 || echo "PATCH_BAKASU_FAILED"; \
             fi; \
@@ -1744,6 +1803,7 @@ jobs:
           find . \( -name "*.orig" -o -name "*.rej" \) -delete
           git add fs kernel/Makefile scripts/kallsyms.c scripts/patch_bakasu_selinux_hide.py security/selinux/hooks.c security/selinux/selinuxfs.c security/selinux/ss/services.c arch/arm64/Makefile arch/arm64/configs/gki_defconfig
           [ -f scripts/custom_manager_sig.json ] && git add scripts/custom_manager_sig.json
+          [ -f scripts/bakasu_pin_commit.txt ] && git add scripts/bakasu_pin_commit.txt
           echo "" >> ../ci_center/configs/susfs/mi17_sm8850.patch
           git diff --cached HEAD >> ../ci_center/configs/susfs/mi17_sm8850.patch
           cd ..
@@ -1803,7 +1863,16 @@ jobs:
           if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
             COUNT=$(git -C "$KSU_DIR" rev-list --count HEAD)
             KSU_VER=$((30000 + COUNT))
+            ACTUAL_KSU_SHA=$(git -C "$KSU_DIR" rev-parse HEAD)
             echo "Compiled with BakaSU version code: $KSU_VER ($(git -C "$KSU_DIR" log -1 --oneline))"
+            if [ -f /tmp/bakasu_pin_commit.txt ]; then
+              EXPECTED_KSU_SHA=$(tr -d '\r\n ' < /tmp/bakasu_pin_commit.txt)
+              if [ "$ACTUAL_KSU_SHA" != "$EXPECTED_KSU_SHA" ]; then
+                echo "ERROR: Compiled BakaSU commit ($ACTUAL_KSU_SHA) did not match pinned bakasu_commit ($EXPECTED_KSU_SHA)!"
+                exit 1
+              fi
+              echo "Verified compiled BakaSU matches pinned commit: $EXPECTED_KSU_SHA"
+            fi
           else
             KSU_VER="latest"
           fi
@@ -1829,15 +1898,18 @@ jobs:
             fi
           fi
 
-          # 3. Verify UID-guarded adbroot & shell -> su masking in selinux_hide_auto.c
+          # 3. Verify UID-guarded adbroot & shell -> su masking in selinux_hide_auto.c (fail fast if missing/moved)
           AUTO_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/KernelSU/kernel/feature/selinux_hide/selinux_hide_auto.c" -print -quit)
-          if [ -n "$AUTO_C" ]; then
-            if grep -q '"adbroot"' "$AUTO_C" && grep -q '":su:"' "$AUTO_C" && grep -q 'current_uid().val >= 10000' "$AUTO_C"; then
-              echo "Verified BakaSU selinux_hide_auto.c patched with UID-guarded adbroot and shell -> su masking"
-            else
-              echo "ERROR: BakaSU selinux_hide_auto.c missing UID-guarded adbroot or shell -> su patch!"
-              exit 1
-            fi
+          if [ -z "$AUTO_C" ]; then
+            echo "ERROR: BakaSU selinux_hide_auto.c not found under $GITHUB_WORKSPACE/kokuban-work!"
+            find "$GITHUB_WORKSPACE/kokuban-work" -iname "*selinux_hide*" 2>/dev/null || true
+            exit 1
+          fi
+          if grep -q '"adbroot"' "$AUTO_C" && grep -q '":su:"' "$AUTO_C" && grep -q 'current_uid().val >= 10000' "$AUTO_C"; then
+            echo "Verified BakaSU selinux_hide_auto.c patched with UID-guarded adbroot and shell -> su masking"
+          else
+            echo "ERROR: BakaSU selinux_hide_auto.c missing UID-guarded adbroot or shell -> su patch!"
+            exit 1
           fi
 
           # 4. Verify SuSFS logging defaults to OFF in fs/susfs.c (silent early boot + BRENE 10/10)
@@ -1959,12 +2031,22 @@ jobs:
           cfg_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
           enabled_cfgs = set(re.findall(r"^(CONFIG_KSU_SUSFS_[A-Z0-9_]+)=y$", cfg_text, flags=re.MULTILINE))
           excluded = {"CONFIG_KSU_SUSFS_SUS_SU", "CONFIG_KSU_SUSFS_DEBUG", "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT"}
+          guard_re = re.compile(
+              r"(?:#\s*(?:ifdef|ifndef)\s+|defined\s*\(\s*|IS_ENABLED\s*\(\s*)"
+              r"(CONFIG_KSU_SUSFS_[A-Z0-9_]+)"
+          )
           src_cfgs = set()
           for rel in ("fs/susfs.c", "include/linux/susfs.h", "include/linux/susfs_def.h"):
               p = kroot / rel
               if p.exists():
-                  src_cfgs.update(re.findall(r"\bCONFIG_KSU_SUSFS_[A-Z0-9_]+\b", p.read_text(encoding="utf-8", errors="replace")))
-          missing_cfgs = sorted(c for c in src_cfgs - enabled_cfgs if c not in excluded)
+                  for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                      if line.lstrip().startswith(("-", "//", "/*", "*")):
+                          continue
+                      for m in guard_re.finditer(line):
+                          flag = m.group(1)
+                          if flag not in excluded:
+                              src_cfgs.add(flag)
+          missing_cfgs = sorted(src_cfgs - enabled_cfgs)
           print(f"SuSFS configs enabled in .config: {len(enabled_cfgs)}")
           if missing_cfgs:
               print(f"::error::SuSFS Kconfig option(s) in source not enabled in .config: {missing_cfgs}")
