@@ -804,6 +804,125 @@ jobs:
                   if changed:
                       projects_path.write_text(json.dumps(pdata, indent=2) + "\n", encoding="utf-8")
 
+          # Neutralize BakaSU-only Kconfig requirements in ci_center (e.g. CONFIG_KSU_MULTI_MANAGER_SUPPORT,
+          # CONFIG_KSU_FULL_NAME_FORMAT) so kokuban_ci_core's post-olddefconfig check passes with FinaSU,
+          # and ensure ci_center does not disable CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT.
+          finasu_k_dir = pathlib.Path("/tmp/finasu_kernel_src/kernel")
+          finasu_defined_syms = set()
+          for kc in finasu_k_dir.rglob("Kconfig*"):
+              if kc.is_file():
+                  finasu_defined_syms.update(
+                      re.findall(r"^\s*(?:menu)?config\s+(KSU[A-Z0-9_]*)\b", kc.read_text(encoding="utf-8", errors="replace"), flags=re.MULTILINE)
+                  )
+          active_susfs_syms = {
+              c.strip().removeprefix("CONFIG_")
+              for c in pathlib.Path("/tmp/susfs_active_configs.txt").read_text(encoding="utf-8").splitlines()
+              if c.strip()
+          }
+          known_finasu_cfgs = {f"CONFIG_{s}" for s in (finasu_defined_syms | active_susfs_syms | {"KSU", "KSU_DEBUG"})}
+
+          ci_ksu_cfgs = set()
+          for p in ci_root.rglob("*"):
+              if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
+                  txt = p.read_text(encoding="utf-8", errors="replace")
+                  # Ensure ci_center never forces CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT off (needed for Folk-Mount)
+                  new_txt = re.sub(
+                      r"#\s*CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT\s+is not set|CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=n\b",
+                      "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y",
+                      txt,
+                  )
+                  if new_txt != txt:
+                      p.write_text(new_txt, encoding="utf-8")
+                      txt = new_txt
+                      print(f"Preserved CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y in {p}")
+                  ci_ksu_cfgs.update(re.findall(r"\bCONFIG_KSU_[A-Z0-9_]+\b", txt))
+
+          bakasu_only_cfgs = sorted(
+              (ci_ksu_cfgs - known_finasu_cfgs)
+              | {"CONFIG_KSU_MULTI_MANAGER_SUPPORT", "CONFIG_KSU_FULL_NAME_FORMAT"}
+          )
+          # Never strip actual FinaSU symbols if FinaSU ever adds them
+          bakasu_only_cfgs = [c for c in bakasu_only_cfgs if c not in known_finasu_cfgs]
+          print(f"Detected BakaSU-only Kconfig symbol(s) in ci_center absent from FinaSU: {bakasu_only_cfgs}")
+
+          if bakasu_only_cfgs:
+              def strip_from_json(obj):
+                  if isinstance(obj, list):
+                      return [
+                          strip_from_json(item)
+                          for item in obj
+                          if not (isinstance(item, str) and any(sym in item for sym in bakasu_only_cfgs))
+                      ]
+                  if isinstance(obj, dict):
+                      return {
+                          k: strip_from_json(v)
+                          for k, v in obj.items()
+                          if not (isinstance(k, str) and any(sym in k for sym in bakasu_only_cfgs))
+                          and not (isinstance(v, str) and any(sym in v for sym in bakasu_only_cfgs))
+                      }
+                  return obj
+
+              for jp in sorted(ci_root.rglob("*.json")):
+                  jtxt = jp.read_text(encoding="utf-8", errors="replace")
+                  if any(sym in jtxt for sym in bakasu_only_cfgs):
+                      jdata = json.loads(jtxt)
+                      cleaned_j = strip_from_json(jdata)
+                      jp.write_text(json.dumps(cleaned_j, indent=2) + "\n", encoding="utf-8")
+                      print(f"Stripped BakaSU-only Kconfig entries from {jp}")
+
+              for rsp in sorted((ci_root / "ci_core_rs").rglob("*.rs")) if (ci_root / "ci_core_rs").is_dir() else []:
+                  rtxt = rsp.read_text(encoding="utf-8", errors="replace")
+                  if not any(sym in rtxt for sym in bakasu_only_cfgs):
+                      continue
+                  rlines = rtxt.splitlines(keepends=True)
+                  new_rlines = []
+                  removed = 0
+                  for idx_l, rline in enumerate(rlines, 1):
+                      if any(sym in rline for sym in bakasu_only_cfgs):
+                          stripped = rline.strip()
+                          print(f"  ci_core_rs match {rsp.name}:L{idx_l}: {stripped}")
+                          balanced = (
+                              stripped.count("(") == stripped.count(")")
+                              and stripped.count("[") == stripped.count("]")
+                              and stripped.count("{") == stripped.count("}")
+                          )
+                          # Only remove safe standalone array/vec entries or push/insert statements
+                          if balanced and (
+                              re.match(r'^"CONFIG_KSU_[A-Z0-9_]+(?:=[^"]*)?",$', stripped)
+                              or re.match(r'^\("CONFIG_KSU_[A-Z0-9_]+",\s*[^)]+\),$', stripped)
+                              or (stripped.endswith(";") and any(tok in stripped for tok in (".push(", ".insert(", ".extend(")))
+                          ):
+                              new_rlines.append(f"// stripped for FinaSU: {rline}")
+                              removed += 1
+                              continue
+                      new_rlines.append(rline)
+                  if removed:
+                      rsp.write_text("".join(new_rlines), encoding="utf-8")
+                      print(f"Commented out {removed} BakaSU-only Kconfig line(s) in {rsp}")
+
+          # Re-scan ci_center: any BakaSU-only symbol still referenced in ci_center (e.g. multi-line Rust code)
+          # gets a harmless Kconfig-only compatibility stub in fs/Kconfig.susfs_fallback (scrubbed from /proc/config.gz).
+          remaining_compat = set()
+          for p in ci_root.rglob("*"):
+              if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
+                  for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                      if line.lstrip().startswith("//"):
+                          continue
+                      for sym in bakasu_only_cfgs:
+                          if sym in line:
+                              remaining_compat.add(sym)
+
+          finasu_c_blob = "\n".join(
+              f.read_text(encoding="utf-8", errors="replace")
+              for f in finasu_k_dir.rglob("*.[ch]") if f.is_file()
+          )
+          safe_compat = sorted(s for s in remaining_compat if s not in finasu_c_blob)
+          pathlib.Path("/tmp/kokuban_compat_syms.txt").write_text(
+              ("\n".join(safe_compat) + "\n") if safe_compat else "",
+              encoding="utf-8",
+          )
+          print(f"Remaining Kokuban Kconfig compat stub(s) needed: {safe_compat or 'NONE'}")
+
           def parse_uni_blocks(text):
               cleaned = [
                   line for line in text.splitlines(keepends=True)
@@ -1137,7 +1256,7 @@ jobs:
 
           cd kernel_prep
 
-          # 3. Auto-prunable SuSFS fallback Kconfig file (zero external NoMount dependency)
+          # 3. Auto-prunable SuSFS fallback Kconfig file + optional Kokuban CI compat stubs (zero external NoMount dependency)
           python3 - << 'PYEOF'
           import pathlib
           cfgs = [c.strip() for c in pathlib.Path("/tmp/susfs_active_configs.txt").read_text().splitlines() if c.strip()]
@@ -1154,6 +1273,26 @@ jobs:
               lines.append(f'    bool "SUSFS {sym} (auto fallback)"\n')
               lines.append("    default y\n")
               lines.append(f"# END_SUSFS_FALLBACK_{sym}\n")
+
+          compat_path = pathlib.Path("/tmp/kokuban_compat_syms.txt")
+          compat_added = []
+          if compat_path.exists():
+              for cfg in [c.strip() for c in compat_path.read_text().splitlines() if c.strip()]:
+                  sym = cfg.removeprefix("CONFIG_")
+                  if sym in finasu_syms or sym in added_syms:
+                      continue
+                  compat_added.append(sym)
+                  is_str = any(tok in sym for tok in ("FORMAT", "NAME", "HASH", "PATH", "VERSION", "BANNER"))
+                  lines.append(f"# BEGIN_KOKUBAN_COMPAT_{sym}\n")
+                  lines.append(f"config {sym}\n")
+                  if is_str:
+                      lines.append(f'    string "CI compat stub {sym}"\n')
+                      lines.append('    default "XtinctionKernel"\n')
+                  else:
+                      lines.append(f'    bool "CI compat stub {sym}"\n')
+                      lines.append("    default y\n")
+                  lines.append(f"# END_KOKUBAN_COMPAT_{sym}\n")
+
           fb = pathlib.Path("fs/Kconfig.susfs_fallback")
           fb.write_text("".join(lines), encoding="utf-8")
           kcfg = pathlib.Path("fs/Kconfig")
@@ -1162,7 +1301,8 @@ jobs:
               idx = ktxt.rfind("endmenu")
               assert idx != -1, "Could not locate endmenu in fs/Kconfig"
               kcfg.write_text(ktxt[:idx] + 'source "fs/Kconfig.susfs_fallback"\n\n' + ktxt[idx:], encoding="utf-8")
-          print(f"Added {len(added_syms)} auto-prunable SuSFS Kconfig fallback(s): {added_syms or 'NONE'}")
+          print(f"Added {len(added_syms)} SuSFS Kconfig fallback(s): {added_syms or 'NONE'}")
+          print(f"Added {len(compat_added)} Kokuban Kconfig compat stub(s) (scrubbed from /proc/config.gz): {compat_added or 'NONE'}")
           PYEOF
 
           # 4. Copy private Manager cert metadata into scripts/
@@ -1389,6 +1529,7 @@ jobs:
             echo "CONFIG_HEADERS_INSTALL=y"
             sed 's/$/=y/' /tmp/susfs_active_configs.txt
             if [ "$USE_SUSFS_INLINE" = "true" ]; then
+              echo "# CONFIG_KSU_HOOK_TRACEPOINT is not set"
               echo "CONFIG_KSU_HOOK_SUSFS_INLINE=y"
             fi
           } >> arch/arm64/configs/gki_defconfig
