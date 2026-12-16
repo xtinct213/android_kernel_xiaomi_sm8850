@@ -352,47 +352,180 @@ jobs:
           PYEOF
           chmod +x finasu_app/manager/app/src/main/jniLibs/arm64-v8a/libksud.so
 
-          # 5. Patch custom applicationId & app_name across finasu_app/manager/
+          # 5. Safely patch custom applicationId & app_name across finasu_app/manager/ (single-line declaration-aware; never crosses newlines or corrupts $managerPackageName usages)
           python3 - << 'PYEOF'
-          import os, pathlib, re
+          import difflib, os, pathlib, re
+
           pkg = os.environ["APP_PKG"]
           app_name = os.environ["APP_LABEL"]
           app_root = pathlib.Path("finasu_app/manager")
           gradle_files = sorted(app_root.rglob("*.gradle.kts"))
           assert gradle_files, f"No *.gradle.kts files found under {app_root}"
 
+          # Log relevant Gradle config lines before patching for clear CI diagnostics
+          for gf in gradle_files:
+              txt = gf.read_text(encoding="utf-8", errors="replace")
+              hits = [
+                  f"  L{i}: {line.strip()}"
+                  for i, line in enumerate(txt.splitlines(), 1)
+                  if re.search(r"KSU_PACKAGE_NAME|KSU_NAME|applicationId|PackageName|ManagerName|APP_PACKAGE_NAME|ndkVersion|compileSdk", line)
+              ]
+              if hits:
+                  print(f"Gradle config in {gf.relative_to(app_root)}:")
+                  for h in hits[:25]:
+                      print(h)
+
           patched_pkg = False
+
+          # 5a. Patch gradle.properties if it declares a manager package property
+          for gprop in sorted(app_root.rglob("gradle.properties")):
+              p_src = gprop.read_text(encoding="utf-8", errors="replace")
+              p_new, n_p = re.subn(
+                  r'^([ \t]*(?:defaultManagerPackageName|managerPackageName|KSU_PACKAGE_NAME)[ \t]*=[ \t]*)[^\r\n]*$',
+                  rf'\g<1>{pkg}',
+                  p_src,
+                  flags=re.MULTILINE,
+              )
+              if n_p > 0:
+                  gprop.write_text(p_new, encoding="utf-8")
+                  print(f"Patched package property in {gprop.relative_to(app_root)} -> {pkg} ({n_p} site(s))")
+                  patched_pkg = True
+
+          # 5b. Line-by-line declaration-aware patching of *.gradle.kts (strictly preserves {}() balance & never touches $managerPackageName usages)
+          pkg_decl_re = re.compile(
+              r'^([ \t]*(?:(?:private|internal|public)[ \t]+)?(?:const[ \t]+)?(?:val|var)[ \t]+(?:defaultManagerPackageName|managerPackageName|DEFAULT_MANAGER_PACKAGE_NAME|MANAGER_PACKAGE_NAME)\b(?:\s*:\s*String)?\s*(?:=|by\b))(.*)$'
+          )
+          name_decl_re = re.compile(
+              r'^([ \t]*(?:(?:private|internal|public)[ \t]+)?(?:const[ \t]+)?(?:val|var)[ \t]+(?:defaultManagerName|managerName|DEFAULT_MANAGER_NAME|MANAGER_NAME)\b(?:\s*:\s*String)?\s*=\s*)(.*)$'
+          )
+          fallback_pkg_re = re.compile(
+              r'(\?:|\borElse\s*\(|\bgetOrElse\s*\{\s*|\bdefaultValue\s*=\s*)([ \t]*)"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+"'
+          )
+          fallback_str_re = re.compile(
+              r'(\?:|\borElse\s*\(|\bgetOrElse\s*\{\s*|\bdefaultValue\s*=\s*)([ \t]*)"[^"\n]+"'
+          )
+          extra_pkg_re = re.compile(
+              r'^([ \t]*(?:(?:private|internal|public)[ \t]+)?(?:val|var)[ \t]+(?:defaultManagerPackageName|managerPackageName)\b[^\n]*\bextra\s*\(\s*)"[^"\n]+"(\s*\))'
+          )
+          app_id_re = re.compile(r'^([ \t]*applicationId\s*=\s*)"[^"\n]+"')
+          simple_str_rhs_re = re.compile(r'^"[^"\n]+"(?:\s*//.*)?$')
+
           for gf in gradle_files:
               g_src = gf.read_text(encoding="utf-8", errors="replace")
-              new_src = g_src
-              new_src, n1 = re.subn(
-                  r'((?:defaultManagerPackageName|managerPackageName)\b[^"\n]*")[^"]+(")',
-                  rf'\g<1>{pkg}\g<2>',
-                  new_src,
-              )
-              new_src, n2 = re.subn(
-                  r'(applicationId\s*=\s*")[^"]+(")',
-                  rf'\g<1>{pkg}\g<2>',
-                  new_src,
-              )
-              if n1 + n2 > 0:
+              lines = g_src.splitlines(keepends=True)
+              out = list(lines)
+              pkg_sites = 0
+              name_sites = 0
+
+              i = 0
+              while i < len(out):
+                  raw = out[i]
+                  sline = raw.rstrip("\r\n")
+                  nl = raw[len(sline):]
+
+                  # Never touch string interpolations such as cppFlags += "-DAPP_PACKAGE_NAME=$managerPackageName"
+                  if "$managerPackageName" in sline or "${managerPackageName}" in sline:
+                      i += 1
+                      continue
+
+                  m_ex = extra_pkg_re.match(sline)
+                  if m_ex:
+                      out[i] = extra_pkg_re.sub(rf'\g<1>"{pkg}"\g<2>', sline, count=1) + nl
+                      pkg_sites += 1
+                      i += 1
+                      continue
+
+                  m_decl = pkg_decl_re.match(sline)
+                  if m_decl:
+                      prefix, rhs = m_decl.group(1), m_decl.group(2)
+                      rhs_strip = rhs.strip()
+                      if prefix.rstrip().endswith("=") and simple_str_rhs_re.match(rhs_strip):
+                          out[i] = f'{prefix} "{pkg}"{nl}' if not prefix.endswith((" ", "\t")) else f'{prefix}"{pkg}"{nl}'
+                          pkg_sites += 1
+                          i += 1
+                          continue
+                      new_rhs, n_fb = fallback_pkg_re.subn(rf'\g<1>\g<2>"{pkg}"', rhs)
+                      if n_fb > 0:
+                          out[i] = f"{prefix}{new_rhs}{nl}"
+                          pkg_sites += n_fb
+                          i += 1
+                          continue
+                      # Multi-line declaration: scan up to 8 continuation lines for fallback package literal
+                      j = i + 1
+                      while j < min(len(out), i + 9):
+                          cline = out[j].rstrip("\r\n")
+                          cnl = out[j][len(cline):]
+                          if not cline.strip():
+                              break
+                          new_c, n_cfb = fallback_pkg_re.subn(rf'\g<1>\g<2>"{pkg}"', cline)
+                          if n_cfb > 0:
+                              out[j] = new_c + cnl
+                              pkg_sites += n_cfb
+                              break
+                          j += 1
+                      i = j
+                      continue
+
+                  m_app = app_id_re.match(sline)
+                  if m_app:
+                      out[i] = app_id_re.sub(rf'\g<1>"{pkg}"', sline, count=1) + nl
+                      pkg_sites += 1
+                      i += 1
+                      continue
+
+                  m_nm = name_decl_re.match(sline)
+                  if m_nm:
+                      prefix, rhs = m_nm.group(1), m_nm.group(2)
+                      if simple_str_rhs_re.match(rhs.strip()):
+                          out[i] = f'{prefix}"{app_name}"{nl}'
+                          name_sites += 1
+                      else:
+                          new_rhs, n_fb = fallback_str_re.subn(rf'\g<1>\g<2>"{app_name}"', rhs)
+                          if n_fb > 0:
+                              out[i] = f"{prefix}{new_rhs}{nl}"
+                              name_sites += n_fb
+                      i += 1
+                      continue
+
+                  i += 1
+
+              new_src = "".join(out)
+              if new_src != g_src:
+                  for ch in "{}()":
+                      assert g_src.count(ch) == new_src.count(ch), (
+                          f"Structural guard failed for {gf.relative_to(app_root)}: '{ch}' count changed "
+                          f"({g_src.count(ch)} -> {new_src.count(ch)})!"
+                      )
                   gf.write_text(new_src, encoding="utf-8")
-                  print(f"Patched package name in {gf.relative_to(app_root)} -> {pkg} ({n1 + n2} site(s))")
-                  patched_pkg = True
+                  diff_txt = "".join(difflib.unified_diff(
+                      g_src.splitlines(keepends=True),
+                      new_src.splitlines(keepends=True),
+                      fromfile=f"a/{gf.relative_to(app_root)}",
+                      tofile=f"b/{gf.relative_to(app_root)}",
+                      n=1,
+                  ))
+                  print(f"Patched {gf.relative_to(app_root)} (pkg={pkg_sites}, name={name_sites}):\n{diff_txt}")
+                  if pkg_sites > 0:
+                      patched_pkg = True
 
           if not patched_pkg:
               app_gradle = app_root / "app" / "build.gradle.kts"
               g_src = app_gradle.read_text(encoding="utf-8", errors="replace")
-              new_src, n3 = re.subn(
-                  r'^([ \t]*applicationId\s*=\s*).*$',
-                  rf'\g<1>"{pkg}"',
-                  g_src,
-                  count=1,
-                  flags=re.MULTILINE,
-              )
-              assert n3 == 1, f"Could not locate applicationId under {app_root}"
-              app_gradle.write_text(new_src, encoding="utf-8")
-              print(f"Forced applicationId in app/build.gradle.kts -> {pkg}")
+              if re.search(r"KSU_PACKAGE_NAME|managerPackageName", g_src):
+                  print(f"Package name is property/env-driven in app/build.gradle.kts; passing {pkg} via Gradle properties & env")
+              else:
+                  new_src, n3 = re.subn(
+                      r'^([ \t]*applicationId\s*=\s*)[^\r\n]+$',
+                      rf'\g<1>"{pkg}"',
+                      g_src,
+                      count=1,
+                      flags=re.MULTILINE,
+                  )
+                  assert n3 == 1, f"Could not locate applicationId under {app_root}"
+                  for ch in "{}()":
+                      assert g_src.count(ch) == new_src.count(ch), f"Structural guard failed on fallback applicationId patch!"
+                  app_gradle.write_text(new_src, encoding="utf-8")
+                  print(f"Forced applicationId in app/build.gradle.kts -> {pkg}")
 
           for sxml in (app_root / "app" / "src" / "main" / "res").glob("values*/strings.xml"):
               stext = sxml.read_text(encoding="utf-8", errors="replace")
@@ -419,7 +552,11 @@ jobs:
           for attempt in 1 2 3; do
             EXTRA_ARGS=""
             [ "$attempt" -gt 1 ] && EXTRA_ARGS="--refresh-dependencies --stacktrace"
-            if ./gradlew :app:assembleRelease --no-daemon $EXTRA_ARGS; then
+            if KSU_PACKAGE_NAME="$APP_PKG" KSU_NAME="$APP_LABEL" MANAGER_PACKAGE_NAME="$APP_PKG" \
+              ./gradlew :app:assembleRelease --no-daemon $EXTRA_ARGS \
+              -PmanagerPackageName="$APP_PKG" \
+              -PKSU_PACKAGE_NAME="$APP_PKG" \
+              -PKSU_NAME="$APP_LABEL"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
