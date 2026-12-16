@@ -831,6 +831,11 @@ jobs:
                       "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y",
                       txt,
                   )
+                  new_txt = re.sub(
+                      r'(\(\s*"CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT"\s*,\s*)"n"(\s*,?\s*\))',
+                      r'\g<1>"y"\g<2>',
+                      new_txt,
+                  )
                   if new_txt != txt:
                       p.write_text(new_txt, encoding="utf-8")
                       txt = new_txt
@@ -877,25 +882,64 @@ jobs:
                   rlines = rtxt.splitlines(keepends=True)
                   new_rlines = []
                   removed = 0
-                  for idx_l, rline in enumerate(rlines, 1):
+                  idx_i = 0
+                  while idx_i < len(rlines):
+                      rline = rlines[idx_i]
+                      stripped = rline.strip()
+
+                      # 1. Handle multi-line Rust tuple elements cleanly:
+                      #    (
+                      #        "CONFIG_KSU_...",
+                      #        "...",
+                      #    ),
+                      if stripped == "(":
+                          depth = 0
+                          end_j = idx_i
+                          while end_j < len(rlines):
+                              cand_s = rlines[end_j].strip()
+                              depth += cand_s.count("(") - cand_s.count(")")
+                              if depth <= 0:
+                                  break
+                              end_j += 1
+                          if depth == 0 and end_j > idx_i and rlines[end_j].strip() in ("),", ")"):
+                              block_txt = "".join(rlines[idx_i:end_j + 1])
+                              if (
+                                  any(sym in block_txt for sym in bakasu_only_cfgs)
+                                  and not any(tok in block_txt for tok in ("{", "}", ";"))
+                              ):
+                                  print(f"  ci_core_rs multi-line tuple {rsp.name}:L{idx_i + 1}-L{end_j + 1} stripped for FinaSU")
+                                  for k_l in range(idx_i, end_j + 1):
+                                      new_rlines.append(f"// stripped for FinaSU: {rlines[k_l]}")
+                                  removed += (end_j - idx_i + 1)
+                                  idx_i = end_j + 1
+                                  continue
+
+                      # 2. Handle single-line tuple elements, array/vec elements (not inside a tuple), or push/insert statements
                       if any(sym in rline for sym in bakasu_only_cfgs):
-                          stripped = rline.strip()
-                          print(f"  ci_core_rs match {rsp.name}:L{idx_l}: {stripped}")
+                          print(f"  ci_core_rs match {rsp.name}:L{idx_i + 1}: {stripped}")
                           balanced = (
                               stripped.count("(") == stripped.count(")")
                               and stripped.count("[") == stripped.count("]")
                               and stripped.count("{") == stripped.count("}")
                           )
-                          # Only remove safe standalone array/vec entries or push/insert statements
+                          prev_nonblank = ""
+                          for back in range(len(new_rlines) - 1, -1, -1):
+                              if new_rlines[back].strip() and not new_rlines[back].lstrip().startswith("//"):
+                                  prev_nonblank = new_rlines[back].strip()
+                                  break
+                          in_open_tuple = prev_nonblank.endswith("(")
                           if balanced and (
-                              re.match(r'^"CONFIG_KSU_[A-Z0-9_]+(?:=[^"]*)?",$', stripped)
-                              or re.match(r'^\("CONFIG_KSU_[A-Z0-9_]+",\s*[^)]+\),$', stripped)
+                              re.match(r'^\("CONFIG_KSU_[A-Z0-9_]+",\s*[^)]+\),$', stripped)
+                              or (not in_open_tuple and re.match(r'^"CONFIG_KSU_[A-Z0-9_]+(?:=[^"]*)?",$', stripped))
                               or (stripped.endswith(";") and any(tok in stripped for tok in (".push(", ".insert(", ".extend(")))
                           ):
                               new_rlines.append(f"// stripped for FinaSU: {rline}")
                               removed += 1
+                              idx_i += 1
                               continue
+
                       new_rlines.append(rline)
+                      idx_i += 1
                   if removed:
                       rsp.write_text("".join(new_rlines), encoding="utf-8")
                       print(f"Commented out {removed} BakaSU-only Kconfig line(s) in {rsp}")
