@@ -547,29 +547,118 @@ jobs:
           print(f"Patched app_name in strings.xml -> {app_name}")
           PYEOF
 
-          # 6. Accept Android SDK licenses and compile release APK via Gradle (IPv4 + retry)
+          # 6. Accept Android SDK licenses, configure Google Maven Central mirror init script (avoids GitHub Actions 403/429 IP blocks),
+          #    probe repo reachability, and compile release APK via Gradle with adaptive network/cache retry
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          export GRADLE_OPTS="${GRADLE_OPTS:-} -Djava.net.preferIPv4Stack=true"
+          BASE_GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000"
           SDKMGR=$(find "$ANDROID_HOME" -maxdepth 4 -type f -name "sdkmanager" -print -quit 2>/dev/null || true)
           if [ -n "$SDKMGR" ] && [ -x "$SDKMGR" ]; then
             (yes || true) | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           fi
+
+          # Create Gradle 9.x-compatible init script that prepends direct Google Android Maven + Google's Maven Central mirror
+          # ahead of repo.maven.apache.org & plugins.gradle.org in both pluginManagement and dependencyResolutionManagement
+          cat << 'GROOVYEOF' > /tmp/priv_keys/ci-mirrors.gradle
+          import java.net.URI
+
+          def googleAndroidUrl = "https://dl.google.com/dl/android/maven2/"
+          def googleCentralMirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+
+          def prependMirrors = { repoHandler ->
+              if (repoHandler.findByName("GoogleAndroidDirect") == null) {
+                  def gRepo = repoHandler.maven {
+                      name = "GoogleAndroidDirect"
+                      url = URI.create(googleAndroidUrl)
+                  }
+                  repoHandler.remove(gRepo)
+                  repoHandler.addFirst(gRepo)
+              }
+              if (repoHandler.findByName("GoogleMavenCentralMirror") == null) {
+                  def mRepo = repoHandler.maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = URI.create(googleCentralMirrorUrl)
+                  }
+                  repoHandler.remove(mRepo)
+                  repoHandler.addFirst(mRepo)
+              }
+          }
+
+          gradle.beforeSettings { settings ->
+              prependMirrors(settings.pluginManagement.repositories)
+              try {
+                  prependMirrors(settings.dependencyResolutionManagement.repositories)
+              } catch (Throwable ignored) {}
+          }
+
+          gradle.settingsEvaluated { settings ->
+              prependMirrors(settings.pluginManagement.repositories)
+              try {
+                  prependMirrors(settings.dependencyResolutionManagement.repositories)
+              } catch (Throwable ignored) {}
+          }
+          GROOVYEOF
+
           cd finasu_app/manager
+          echo "=== Gradle repository preflight diagnostics ==="
+          [ -f settings.gradle.kts ] && head -n 45 settings.gradle.kts || true
+          [ -f build.gradle.kts ] && head -n 25 build.gradle.kts || true
+          AGP_VER=$(grep -Eo '(?:agp|androidGradlePlugin)[[:space:]]*=[[:space:]]*"[0-9][^"]*"' gradle/libs.versions.toml 2>/dev/null | head -n 1 | grep -Eo '"[^"]+"' | tr -d '"' || true)
+          [ -z "$AGP_VER" ] && AGP_VER=$(grep -Eo 'com\.android\.application["'\'']\s*\)?\s*version\s*["'\''][0-9][^"'\'']*' build.gradle.kts 2>/dev/null | head -n 1 | grep -Eo '[0-9][^"'\'']*$' || true)
+          AGP_VER="${AGP_VER:-9.4.1}"
+          echo "Detected AGP version: $AGP_VER"
+          for probe_url in \
+            "https://dl.google.com/dl/android/maven2/com/android/application/com.android.application.gradle.plugin/${AGP_VER}/com.android.application.gradle.plugin-${AGP_VER}.pom" \
+            "https://maven.google.com/com/android/application/com.android.application.gradle.plugin/${AGP_VER}/com.android.application.gradle.plugin-${AGP_VER}.pom" \
+            "https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-stdlib/maven-metadata.xml" \
+            "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/maven-metadata.xml"; do
+            HTTP_CODE=$(curl -sS -L -I --max-time 15 -o /dev/null -w "%{http_code}" "$probe_url" || echo "curl_err")
+            echo "  HTTP $HTTP_CODE <- $probe_url"
+          done
+
           chmod +x ./gradlew
           for attempt in 1 2 3; do
+            INIT_ARGS="-I /tmp/priv_keys/ci-mirrors.gradle"
             EXTRA_ARGS=""
-            [ "$attempt" -gt 1 ] && EXTRA_ARGS="--refresh-dependencies --stacktrace"
-            if KSU_PACKAGE_NAME="$APP_PKG" KSU_NAME="$APP_LABEL" MANAGER_PACKAGE_NAME="$APP_PKG" \
-              ./gradlew :app:assembleRelease --no-daemon $EXTRA_ARGS \
-              -PmanagerPackageName="$APP_PKG" \
-              -PKSU_PACKAGE_NAME="$APP_PKG" \
-              -PKSU_NAME="$APP_LABEL"; then
-              break
+            ATTEMPT_OPTS="$BASE_GRADLE_OPTS"
+            if [ "$attempt" -eq 1 ]; then
+              echo "Gradle attempt 1: dual-stack + Google Maven Central mirror init script"
+            elif [ "$attempt" -eq 2 ]; then
+              echo "Gradle attempt 2: forcing IPv4 + Google mirror + clearing stale modules-2 cache"
+              rm -rf "$HOME/.gradle/caches/modules-2"
+              ATTEMPT_OPTS="$BASE_GRADLE_OPTS -Djava.net.preferIPv4Stack=true"
+              EXTRA_ARGS="--refresh-dependencies --stacktrace"
+            else
+              echo "Gradle attempt 3: dual-stack without mirror init script + verbose HTTP diagnostics"
+              rm -rf "$HOME/.gradle/caches/modules-2"
+              INIT_ARGS=""
+              EXTRA_ARGS="--refresh-dependencies --stacktrace --info"
             fi
+
             if [ "$attempt" -eq 3 ]; then
-              echo "ERROR: Gradle build failed after 3 attempts"
-              exit 1
+              if GRADLE_OPTS="$ATTEMPT_OPTS" KSU_PACKAGE_NAME="$APP_PKG" KSU_NAME="$APP_LABEL" MANAGER_PACKAGE_NAME="$APP_PKG" \
+                ./gradlew :app:assembleRelease --no-daemon $INIT_ARGS $EXTRA_ARGS \
+                -PmanagerPackageName="$APP_PKG" \
+                -PKSU_PACKAGE_NAME="$APP_PKG" \
+                -PKSU_NAME="$APP_LABEL" > /tmp/priv_keys/gradle_attempt3.log 2>&1; then
+                tail -n 40 /tmp/priv_keys/gradle_attempt3.log
+                break
+              else
+                echo "=== Gradle attempt 3 HTTP / resolution diagnostic lines ==="
+                grep -Ei 'HTTP|status code|403|429|404|502|503|SSL|PKIX|Could not resolve|Could not GET|Could not HEAD|Resource missing|Exception:' /tmp/priv_keys/gradle_attempt3.log | tail -n 80 || true
+                echo "=== Gradle attempt 3 tail ==="
+                tail -n 60 /tmp/priv_keys/gradle_attempt3.log || true
+                echo "ERROR: Gradle build failed after 3 attempts"
+                exit 1
+              fi
+            else
+              if GRADLE_OPTS="$ATTEMPT_OPTS" KSU_PACKAGE_NAME="$APP_PKG" KSU_NAME="$APP_LABEL" MANAGER_PACKAGE_NAME="$APP_PKG" \
+                ./gradlew :app:assembleRelease --no-daemon $INIT_ARGS $EXTRA_ARGS \
+                -PmanagerPackageName="$APP_PKG" \
+                -PKSU_PACKAGE_NAME="$APP_PKG" \
+                -PKSU_NAME="$APP_LABEL"; then
+                break
+              fi
             fi
             echo "Gradle attempt $attempt failed; retrying in 15s..."
             sleep 15
@@ -613,7 +702,7 @@ jobs:
           fi
 
           # 8. Scrub private keystore & manager source immediately (retain only public cert JSON)
-          rm -rf /tmp/priv_keys/signing.jks /tmp/priv_keys/signing.der /tmp/priv_keys/aligned.apk finasu_app
+          rm -rf /tmp/priv_keys/signing.jks /tmp/priv_keys/signing.der /tmp/priv_keys/aligned.apk /tmp/priv_keys/ci-mirrors.gradle /tmp/priv_keys/gradle_attempt3.log finasu_app
 
       - name: Checkout xtinct213/android_kernel_xiaomi_sm8850 (bakasu)
         uses: actions/checkout@v4
