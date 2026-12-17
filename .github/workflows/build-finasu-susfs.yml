@@ -83,7 +83,7 @@ env:
 jobs:
   build-kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Free up runner disk space
         run: |
@@ -1960,12 +1960,20 @@ jobs:
                 || { echo "ERROR: use_susfs_inline=true requested, but CONFIG_KSU_HOOK_SUSFS_INLINE=y not active in .config!"; exit 1; }
               echo "Verified CONFIG_KSU_HOOK_SUSFS_INLINE=y enabled (zero-kprobe ARM64 direct inline backend)"
             fi
-            # Hard assertions for FolkZygisk-critical SuSFS stealth primitives (maps, mounts, namespace umount)
-            for zflag in CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_TRY_UMOUNT; do
+            # Hard assertions for FolkZygisk-critical SuSFS primitives that still exist upstream.
+            # SUS_MAP + SUS_MOUNT are required. TRY_UMOUNT lost its Kconfig gate in SuSFS 2.4.0
+            # (umount-for-zygote is now unconditional), so only assert it when this SuSFS version still defines it.
+            for zflag in CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_MOUNT; do
               grep -q "^${zflag}=y$" "$BUILD_CFG" \
                 || { echo "ERROR: Required FolkZygisk stealth flag ${zflag}=y missing from .config!"; exit 1; }
             done
-            echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, TRY_UMOUNT"
+            if grep -qx 'CONFIG_KSU_SUSFS_TRY_UMOUNT' /tmp/susfs_active_configs.txt 2>/dev/null; then
+              grep -q '^CONFIG_KSU_SUSFS_TRY_UMOUNT=y$' "$BUILD_CFG" \
+                || { echo "ERROR: Required FolkZygisk stealth flag CONFIG_KSU_SUSFS_TRY_UMOUNT=y missing from .config!"; exit 1; }
+              echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, TRY_UMOUNT"
+            else
+              echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT (TRY_UMOUNT has no Kconfig gate in this SuSFS version; umount-for-zygote is unconditional)"
+            fi
             if [ "$USE_SUSFS_INLINE" = "true" ] || [ "$REQUIRE_PREINIT" = "true" ]; then
               UAPI_HDR=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/usr/include/linux/types.h" -print -quit 2>/dev/null || true)
               [ -n "$UAPI_HDR" ] || { echo "ERROR: Target UAPI headers (usr/include/linux/types.h) missing; FinaSU preinit was not built!"; exit 1; }
