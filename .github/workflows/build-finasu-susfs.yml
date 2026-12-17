@@ -1631,10 +1631,12 @@ jobs:
           #     so $(srctree)/$(src)/... expands to '../../drivers/kernelsu/...' (ENOENT).
           tools_dir = ksu_dir / "kernel" / "tools"
           tool_scripts = []
+          for shf in sorted((ksu_dir / "kernel").rglob("*.sh")):
+              if shf.is_file():
+                  shf.chmod(0o755)
           if tools_dir.is_dir():
               for shf in sorted(tools_dir.glob("*.sh")):
                   if shf.is_file():
-                      shf.chmod(0o755)
                       tool_scripts.append(shf.name)
 
           for mk in sorted((ksu_dir / "kernel").rglob("*")):
@@ -1697,12 +1699,17 @@ jobs:
           EOF
           chmod +x scripts/patch_finasu_and_susfs.py
 
-          # 6. Hook arch/arm64/Makefile to enforce stock AOSP identity and run fail-fast FinaSU sync
+          # 6. Hook arch/arm64/Makefile to enforce stock AOSP identity, build UAPI headers for FinaSU preinit, and run fail-fast FinaSU sync
           cat << 'EOF' >> arch/arm64/Makefile
 
           # Force stock AOSP build identity in /proc/version regardless of CI wrapper overrides
           override export KBUILD_BUILD_USER := build-user
           override export KBUILD_BUILD_HOST := build-host
+
+          # Ensure sanitized arm64 UAPI headers are installed to $(objtree)/usr/include before drivers/kernelsu compiles (enables FinaSU preinit)
+          ifeq ($(KBUILD_EXTMOD),)
+          prepare: headers
+          endif
 
           # Swap KernelSU -> FinaSU, lock private cert, silence SuSFS logs & dedupe Kconfig ONCE before Kbuild evaluates
           ifeq ($(wildcard $(srctree)/KernelSU/.finasu_sync_done),)
@@ -1715,7 +1722,8 @@ jobs:
           endif
           EOF
 
-          if [ "$REQUIRE_PREINIT" = "true" ]; then
+          # Fail fast inside drivers/kernelsu/Kbuild if target UAPI headers are ever missing when SUSFS Inline (which calls preinit hooks) is enabled
+          if [ "$REQUIRE_PREINIT" = "true" ] || [ "$USE_SUSFS_INLINE" = "true" ]; then
             echo "override export KSU_REQUIRE_PREINIT := 1" >> arch/arm64/Makefile
           fi
 
@@ -1939,7 +1947,7 @@ jobs:
           BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" -print -quit)
           if [ -n "$BUILD_CFG" ]; then
             echo "=== Compiled FinaSU / SuSFS / Stealth flags ==="
-            grep -E '^(# )?CONFIG_(KSU|KSU_DEBUG|KSU_SUSFS_DEBUG|KSU_HOOK_SUSFS_INLINE|KSU_SUSFS|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
+            grep -E '^(# )?CONFIG_(KSU|KSU_DEBUG|KSU_SUSFS_DEBUG|KSU_HOOK_SUSFS_INLINE|KSU_SUSFS|HEADERS_INSTALL|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
             if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD|NOMOUNT|KSU_DEBUG|KSU_SUSFS_DEBUG)=y|^CONFIG_LSM=.*baseband_guard' "$BUILD_CFG"; then
               echo "ERROR: Baseband-Guard, external NoMount, or KSU/SuSFS debug flag leaked into .config!"
               exit 1
@@ -1958,6 +1966,11 @@ jobs:
                 || { echo "ERROR: Required FolkZygisk stealth flag ${zflag}=y missing from .config!"; exit 1; }
             done
             echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, TRY_UMOUNT"
+            if [ "$USE_SUSFS_INLINE" = "true" ] || [ "$REQUIRE_PREINIT" = "true" ]; then
+              UAPI_HDR=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/usr/include/linux/types.h" -print -quit 2>/dev/null || true)
+              [ -n "$UAPI_HDR" ] || { echo "ERROR: Target UAPI headers (usr/include/linux/types.h) missing; FinaSU preinit was not built!"; exit 1; }
+              echo "Verified target UAPI headers installed for FinaSU preinit: $UAPI_HDR"
+            fi
           fi
 
           # Verify mainline GKI 6.12 ptrace_message clearing is intact (prevents Zygote PID leak via PTRACE_GETEVENTMSG)
