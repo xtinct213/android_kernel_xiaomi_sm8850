@@ -1626,16 +1626,49 @@ jobs:
               if fb_text != fb_orig:
                   fb.write_text(fb_text, encoding="utf-8")
 
-          for mk in (ksu_dir / "kernel" / "Kbuild", ksu_dir / "kernel" / "Makefile"):
-              if mk.exists():
-                  mt = mk.read_text(encoding="utf-8", errors="replace")
-                  new_mt = mt.replace("--dirty", "").replace("-dirty", "")
-                  new_mt = new_mt.replace("KokubanKernel@BakaSU", "XtinctionKernel").replace("KokubanKernel", "XtinctionKernel")
-                  if new_mt != mt:
-                      mk.write_text(new_mt, encoding="utf-8")
+          # 4b. Fix Linux 6.9+/6.12 out-of-tree (O=out) Kbuild double-$(srctree) expansion in FinaSU
+          #     On Linux 6.12 with O=out, $(srctree) is '..' and $(src) is ALREADY '../drivers/kernelsu',
+          #     so $(srctree)/$(src)/... expands to '../../drivers/kernelsu/...' (ENOENT).
+          tools_dir = ksu_dir / "kernel" / "tools"
+          tool_scripts = []
+          if tools_dir.is_dir():
+              for shf in sorted(tools_dir.glob("*.sh")):
+                  if shf.is_file():
+                      shf.chmod(0o755)
+                      tool_scripts.append(shf.name)
 
-          # 5. Diagnostic summary of inline ksu_handle_* hooks present in kernel tree (for SUSFS Inline mode)
-          hook_files = ("fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c")
+          for mk in sorted((ksu_dir / "kernel").rglob("*")):
+              if not (mk.is_file() and mk.name in ("Kbuild", "Makefile")):
+                  continue
+              mt = mk.read_text(encoding="utf-8", errors="replace")
+              new_mt = mt.replace("--dirty", "").replace("-dirty", "")
+              new_mt = new_mt.replace("KokubanKernel@BakaSU", "XtinctionKernel").replace("KokubanKernel", "XtinctionKernel")
+
+              # Normalize $(srctree)/$(src) -> $(src) (fixes tools/, -I includes, git -C, wildcards under O=out)
+              n_src = new_mt.count("$(srctree)/$(src)") + new_mt.count("${srctree}/${src}")
+              new_mt = new_mt.replace("$(srctree)/$(src)", "$(src)").replace("${srctree}/${src}", "$(src)")
+              new_mt = new_mt.replace("$(srctree)/$(dir $(lastword $(MAKEFILE_LIST)))", "$(dir $(lastword $(MAKEFILE_LIST)))")
+
+              # Safety net: normalize any indirect $(srctree)/$(VAR)/tools/<script>.sh to $(srctree)/drivers/kernelsu/tools/<script>.sh
+              n_tool = 0
+              for sname in tool_scripts:
+                  new_mt, c = re.subn(
+                      rf"(?:\$\(srctree\)|\$\{{srctree\}}|\.\.)/[^\s\"'`;|&]+?/tools/{re.escape(sname)}\b",
+                      f"$(srctree)/drivers/kernelsu/tools/{sname}",
+                      new_mt,
+                  )
+                  n_tool += c
+
+              if new_mt != mt:
+                  mk.write_text(new_mt, encoding="utf-8")
+                  if n_src or n_tool:
+                      print(
+                          f"patch_finasu_and_susfs: fixed O=out Kbuild paths in {mk} "
+                          f"(srctree/src={n_src}, tool_scripts={n_tool})"
+                      )
+
+          # 5. Diagnostic summary of inline ksu_handle_* hooks & early pre-flight of check_susfs_inline.sh
+          hook_files = ("fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c", "drivers/input/input.c")
           found_hooks = {}
           for rel in hook_files:
               p = srctree / rel
@@ -1644,6 +1677,22 @@ jobs:
                   if hits:
                       found_hooks[rel] = hits
           print(f"patch_finasu_and_susfs: detected inline hook call sites -> {found_hooks}")
+
+          check_inline = ksu_dir / "kernel" / "tools" / "check_susfs_inline.sh"
+          if check_inline.is_file():
+              env_chk = dict(os.environ, srctree=str(srctree))
+              chk_res = subprocess.run(
+                  ["sh", str(check_inline), str(srctree)],
+                  cwd=str(srctree),
+                  env=env_chk,
+                  capture_output=True,
+                  text=True,
+              )
+              chk_out = (chk_res.stdout + "\n" + chk_res.stderr).strip()
+              if chk_res.returncode == 0:
+                  print(f"patch_finasu_and_susfs: pre-flight check_susfs_inline.sh PASS ({chk_out or 'ok'})")
+              else:
+                  print(f"patch_finasu_and_susfs: pre-flight check_susfs_inline.sh returned rc={chk_res.returncode}:\n{chk_out}")
           done_sentinel.write_text("ok\n", encoding="utf-8")
           EOF
           chmod +x scripts/patch_finasu_and_susfs.py
