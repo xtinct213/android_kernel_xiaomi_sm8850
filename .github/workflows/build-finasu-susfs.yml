@@ -57,6 +57,11 @@ on:
         required: false
         default: ""
         type: string
+      bundle_stealth_companion:
+        description: "Generate & bundle zero-conflict Android 16/17 BRENE-equivalent companion module ZIP with offline WebUI (conditional resetprop -n, A17 persistent_properties 0600 self-heal, FolkZygisk/Sui live monitor, trace cleanup)"
+        required: false
+        default: true
+        type: boolean
 
 env:
   FORK_REPO: "xtinct213/android_kernel_xiaomi_sm8850"
@@ -73,10 +78,12 @@ env:
   MIN_SUSFS_VERSION: ${{ inputs.min_susfs_version || '' }}
   STRICT_SUSFS_PARITY: ${{ inputs.strict_susfs_parity == false && 'false' || 'true' }}
   SUSFS_COMMIT: ${{ inputs.susfs_commit || '' }}
+  BUNDLE_STEALTH_COMPANION: ${{ inputs.bundle_stealth_companion == false && 'false' || 'true' }}
 
 jobs:
   build-kernel:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - name: Free up runner disk space
         run: |
@@ -270,6 +277,7 @@ jobs:
 
       - name: Build Private FinaSU Manager APK (Custom Package + Private Keystore)
         if: env.BUILD_PRIVATE_MANAGER == 'true'
+        timeout-minutes: 25
         env:
           KEYSTORE_B64: ${{ secrets.MANAGER_KEYSTORE_B64 }}
           KEYSTORE_PASS: ${{ secrets.MANAGER_KEYSTORE_PASSWORD }}
@@ -1369,6 +1377,11 @@ jobs:
           ksu_dir = srctree / "KernelSU"
           staged_finasu = pathlib.Path("/tmp/finasu_kernel_src")
           sentinel = ksu_dir / ".finasu_swapped"
+          done_sentinel = ksu_dir / ".finasu_sync_done"
+
+          # Fast-exit if full FinaSU sync already completed (prevents touching Kconfig/Kbuild mtimes during Kbuild SYNC)
+          if done_sentinel.exists():
+              sys.exit(0)
 
           # 1. Atomically replace Kokuban's BakaSU KernelSU tree with staged full-history FinaSU tree
           if staged_finasu.is_dir() and not sentinel.exists():
@@ -1500,7 +1513,8 @@ jobs:
           # 4. Prune duplicate SuSFS Kconfig fallbacks already declared by FinaSU and clean driver version strings
           fb = srctree / "fs" / "Kconfig.susfs_fallback"
           if fb.exists():
-              fb_text = fb.read_text(encoding="utf-8", errors="replace")
+              fb_orig = fb.read_text(encoding="utf-8", errors="replace")
+              fb_text = fb_orig
               finasu_kconfigs = "\n".join(
                   kc.read_text(encoding="utf-8", errors="replace")
                   for kc in (ksu_dir / "kernel").rglob("Kconfig*") if kc.is_file()
@@ -1519,7 +1533,9 @@ jobs:
                               mt = mk.read_text(encoding="utf-8", errors="replace")
                               if f"CONFIG_{sym}" not in mt:
                                   mk.write_text(mt + f"\nccflags-y += -DCONFIG_{sym}=1\n", encoding="utf-8")
-              fb.write_text(fb_text, encoding="utf-8")
+              # Only rewrite fs/Kconfig.susfs_fallback if contents actually changed so Kconfig mtime never churns
+              if fb_text != fb_orig:
+                  fb.write_text(fb_text, encoding="utf-8")
 
           for mk in (ksu_dir / "kernel" / "Kbuild", ksu_dir / "kernel" / "Makefile"):
               if mk.exists():
@@ -1539,6 +1555,7 @@ jobs:
                   if hits:
                       found_hooks[rel] = hits
           print(f"patch_finasu_and_susfs: detected inline hook call sites -> {found_hooks}")
+          done_sentinel.write_text("ok\n", encoding="utf-8")
           EOF
           chmod +x scripts/patch_finasu_and_susfs.py
 
@@ -1549,12 +1566,14 @@ jobs:
           override export KBUILD_BUILD_USER := build-user
           override export KBUILD_BUILD_HOST := build-host
 
-          # Swap KernelSU -> FinaSU, lock private cert, silence SuSFS logs & dedupe Kconfig before Kbuild evaluates
+          # Swap KernelSU -> FinaSU, lock private cert, silence SuSFS logs & dedupe Kconfig ONCE before Kbuild evaluates
+          ifeq ($(wildcard $(srctree)/KernelSU/.finasu_sync_done),)
           _SYNC_FINASU_SUSFS := $(shell if [ -f "$(srctree)/scripts/patch_finasu_and_susfs.py" ]; then \
             python3 "$(srctree)/scripts/patch_finasu_and_susfs.py" "$(srctree)" >&2 || echo "PATCH_FINASU_FAILED"; \
           fi)
           ifneq ($(findstring PATCH_FINASU_FAILED,$(_SYNC_FINASU_SUSFS)),)
           $(error patch_finasu_and_susfs.py failed; aborting build early)
+          endif
           endif
           EOF
 
@@ -1605,14 +1624,73 @@ jobs:
             "https://github.com/${FORK_REPO}"
 
       - name: Build Kernel via Kokuban CI Center (with FinaSU swap hook)
+        timeout-minutes: 60
         working-directory: ci_center
         run: |
+          set -euo pipefail
           chmod +x ./kokuban
-          ./kokuban build mi17_sm8850 bakasu bakasu \
+          rm -f /tmp/kokuban_watchdog_tripped
+
+          # Launch Kokuban in its own process group so watchdog can terminate the full build tree cleanly
+          setsid ./kokuban build mi17_sm8850 bakasu bakasu \
             --with-susfs \
             --no-bbg \
             --no-hybridmount \
-            --local-root "$GITHUB_WORKSPACE/kokuban-work"
+            --local-root "$GITHUB_WORKSPACE/kokuban-work" &
+          BUILD_PID=$!
+
+          # Background failsafe watchdog:
+          #  1. Aborts immediately if Kbuild loops on 'SYNC include/config/auto.conf' (>= 10 times)
+          #  2. Aborts if the active build log stops growing for 20 consecutive minutes (deadlock/hung fetch)
+          (
+            LAST_SIZE=-1
+            STALL_SECS=0
+            MAX_STALL_SECS=1200
+            POLL_SECS=15
+            while kill -0 "$BUILD_PID" 2>/dev/null; do
+              sleep "$POLL_SECS"
+              kill -0 "$BUILD_PID" 2>/dev/null || break
+              LOG_FILE=$(ls -t "$GITHUB_WORKSPACE/kokuban-work/logs"/*/*.log 2>/dev/null | head -n 1 || true)
+              if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ]; then
+                SYNC_COUNT=$(grep -Ec 'SYNC[[:space:]]+include/config/auto\.conf' "$LOG_FILE" 2>/dev/null || true)
+                if [ "${SYNC_COUNT:-0}" -ge 10 ]; then
+                  echo "::error::Watchdog tripped: Kbuild 'SYNC include/config/auto.conf' looped ${SYNC_COUNT} times; aborting build early."
+                  echo "sync_loop:${SYNC_COUNT}" > /tmp/kokuban_watchdog_tripped
+                  kill -TERM -- -"$BUILD_PID" 2>/dev/null || kill -TERM "$BUILD_PID" 2>/dev/null || true
+                  sleep 5
+                  kill -KILL -- -"$BUILD_PID" 2>/dev/null || kill -KILL "$BUILD_PID" 2>/dev/null || true
+                  exit 0
+                fi
+                CUR_SIZE=$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)
+                if [ "$CUR_SIZE" = "$LAST_SIZE" ]; then
+                  STALL_SECS=$((STALL_SECS + POLL_SECS))
+                  if [ "$STALL_SECS" -ge "$MAX_STALL_SECS" ]; then
+                    echo "::error::Watchdog tripped: no build log progress in $LOG_FILE for $((MAX_STALL_SECS / 60)) minutes; aborting build."
+                    echo "stall:${STALL_SECS}" > /tmp/kokuban_watchdog_tripped
+                    kill -TERM -- -"$BUILD_PID" 2>/dev/null || kill -TERM "$BUILD_PID" 2>/dev/null || true
+                    sleep 5
+                    kill -KILL -- -"$BUILD_PID" 2>/dev/null || kill -KILL "$BUILD_PID" 2>/dev/null || true
+                    exit 0
+                  fi
+                else
+                  LAST_SIZE="$CUR_SIZE"
+                  STALL_SECS=0
+                fi
+              fi
+            done
+          ) &
+          WATCHDOG_PID=$!
+
+          BUILD_RC=0
+          wait "$BUILD_PID" || BUILD_RC=$?
+          kill "$WATCHDOG_PID" 2>/dev/null || true
+          wait "$WATCHDOG_PID" 2>/dev/null || true
+
+          if [ -f /tmp/kokuban_watchdog_tripped ]; then
+            echo "ERROR: Kernel build terminated by failsafe watchdog ($(cat /tmp/kokuban_watchdog_tripped))"
+            exit 124
+          fi
+          exit "$BUILD_RC"
 
       - name: Dump Build Failure Tail (Diagnostics)
         if: failure()
@@ -1736,6 +1814,21 @@ jobs:
                 || { echo "ERROR: use_susfs_inline=true requested, but CONFIG_KSU_HOOK_SUSFS_INLINE=y not active in .config!"; exit 1; }
               echo "Verified CONFIG_KSU_HOOK_SUSFS_INLINE=y enabled (zero-kprobe ARM64 direct inline backend)"
             fi
+            # Hard assertions for FolkZygisk-critical SuSFS stealth primitives (maps, mounts, namespace umount)
+            for zflag in CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_TRY_UMOUNT; do
+              grep -q "^${zflag}=y$" "$BUILD_CFG" \
+                || { echo "ERROR: Required FolkZygisk stealth flag ${zflag}=y missing from .config!"; exit 1; }
+            done
+            echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, TRY_UMOUNT"
+          fi
+
+          # Verify mainline GKI 6.12 ptrace_message clearing is intact (prevents Zygote PID leak via PTRACE_GETEVENTMSG)
+          SIGNAL_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/kernel/signal.c" -print -quit)
+          PTRACE_C=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/kernel/ptrace.c" -print -quit)
+          if grep -Eq 'ptrace_message[[:space:]]*=[[:space:]]*0' "${SIGNAL_C:-/dev/null}" "${PTRACE_C:-/dev/null}" 2>/dev/null; then
+            echo "Verified upstream ptrace_message=0 clearing is intact in kernel/signal.c / kernel/ptrace.c"
+          else
+            echo "::warning::Could not confirm ptrace_message=0 clearing in kernel/signal.c or kernel/ptrace.c"
           fi
 
           # 8. Strict SuSFS Kconfig parity audit (including HAS_MAGIC_MOUNT)
@@ -1790,7 +1883,825 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/artifact_out"
 
-      - name: Upload Kernel ZIP & FinaSU Manager Bundle
+      - name: Build Android 16/17 FinaSU Stealth Companion Module ZIP (WebUI + BRENE Equivalents)
+        if: env.BUNDLE_STEALTH_COMPANION == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifact_out" /tmp/companion_mod
+          KSU_DIR=$(find "$GITHUB_WORKSPACE/kokuban-work" -type d -name "KernelSU" -print -quit 2>/dev/null || true)
+          KSU_VER="latest"
+          if [ -n "$KSU_DIR" ] && [ -d "$KSU_DIR/.git" ]; then
+            KSU_VER=$((30000 + $(git -C "$KSU_DIR" rev-list --count HEAD)))
+          fi
+          FINASU_SRC_TAG=$(jq -r '.source // "HEAD"' /tmp/finasu_official/finasu_meta.json 2>/dev/null || echo "HEAD")
+
+          KSU_VER="$KSU_VER" FINASU_SRC_TAG="$FINASU_SRC_TAG" python3 - << 'PYEOF'
+          import os, pathlib, re, subprocess, textwrap, zipfile
+          from datetime import datetime, timezone
+
+          out_dir = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "artifact_out"
+          stage = pathlib.Path("/tmp/companion_mod/xtinction_finasu_stealth")
+          stage.mkdir(parents=True, exist_ok=True)
+          (stage / "webroot").mkdir(parents=True, exist_ok=True)
+
+          ksu_ver = os.environ.get("KSU_VER", "latest")
+          src_tag = os.environ.get("FINASU_SRC_TAG", "HEAD")
+          build_date = datetime.now(timezone.utc).strftime("%Y%m%d")
+          ver_code = build_date
+
+          module_prop = "\n".join([
+              "id=xtinction_finasu_stealth",
+              "name=Xtinction FinaSU Stealth Companion (A16/A17)",
+              f"version=v{build_date}-{src_tag}",
+              f"versionCode={ver_code}",
+              "author=xtinct213",
+              f"description=Zero-conflict BRENE-equivalent userspace stealth + offline WebUI for FinaSU on Android 16/17 (API 36/37): conditional resetprop -n (never -p), A17 persistent_properties 0600 self-heal, FolkZygisk & Sui live status monitor, conflict detector, trace cleanup, and skip_mount (zygote_next safe). Built alongside FinaSU {ksu_ver}.",
+          ]) + "\n"
+
+          customize_sh = textwrap.dedent("""\
+          #!/system/bin/sh
+          # FinaSU Standard Module Installer (Android 16 / Android 17 + WebUI)
+          SKIPUNZIP=0
+
+          if [ "${BOOTMODE:-false}" != "true" ]; then
+            ui_print "! Install this module from FinaSU Manager inside booted Android."
+            abort "! Recovery installation is not supported."
+          fi
+
+          SDK="${API:-$(getprop ro.build.version.sdk 2>/dev/null)}"
+          REL="$(getprop ro.build.version.release 2>/dev/null)"
+          ui_print "- Installing Xtinction FinaSU Stealth Companion (with WebUI)"
+          ui_print "- Target OS: Android ${REL:-unknown} (API ${SDK:-unknown}) | ABI: ${ABI:-arm64-v8a}"
+
+          if [ -n "$SDK" ] && [ "$SDK" -ge 37 ] 2>/dev/null; then
+            ui_print "- Android 17 (API 37+) detected: skip_mount (zygote_next safe) + persistent_properties 0600 guard active"
+          elif [ -n "$SDK" ] && [ "$SDK" -ge 36 ] 2>/dev/null; then
+            ui_print "- Android 16 (API 36) detected: sys.oem_unlock_allowed delete + persistent_properties 0600 guard active"
+          fi
+
+          # Warn if overlapping legacy SUSFS / NoMount / external Zygisk modules are active
+          for mod_dir in /data/adb/modules/*; do
+            [ -d "$mod_dir" ] || continue
+            [ -f "$mod_dir/disable" ] && continue
+            [ -f "$mod_dir/remove" ] && continue
+            mid="$(basename "$mod_dir")"
+            case "$mid" in
+              *brene*|*BRENE*|*susfs4ksu*|*nomount*|*NoMount*)
+                ui_print "! Warning: active module '$mid' may overlap with FinaSU built-in SUSFS / Folk-Mount."
+                ;;
+              *zygisksu*|*ZygiskNext*|*rezygisk*|*ReZygisk*|*neozygisk*|*NeoZygisk*|*brezygisk*|*shamiko*|*Shamiko*|*brewheel*|*BreWheel*|*treatwheel*|*zygisk_assistant*)
+                ui_print "! Warning: external Zygisk/hiding module '$mid' detected; FolkZygisk stands down when external providers are active."
+                ;;
+            esac
+          done
+
+          chmod 0755 "$MODPATH/boot-completed.sh" "$MODPATH/action.sh" "$MODPATH/uninstall.sh"
+          if [ -d "$MODPATH/webroot" ]; then
+            chmod 0755 "$MODPATH/webroot"
+            chmod 0644 "$MODPATH/webroot/index.html"
+          fi
+          touch "$MODPATH/skip_mount"
+          ui_print "- Zero-mount mode active (skip_mount): no system/ overlays will be created."
+          ui_print "- Reboot once, then open WebUI or tap Action in FinaSU Manager to verify stealth."
+          """)
+
+          boot_completed_sh = textwrap.dedent("""\
+          #!/system/bin/sh
+          # Xtinction FinaSU Stealth Companion - boot-completed.sh
+          # Runs in background after sys.boot_completed=1 so vendor init & crypto transitions stay untouched.
+          # Zero SUSFS ioctl calls (FinaSU Manager remains the sole SUSFS controller).
+          # Strictly avoids resetprop -p (--persistent) to prevent Android 16/17 persistent_properties corruption.
+
+          MODDIR="${0%/*}"
+          STATUS_FILE="$MODDIR/.last_run"
+
+          find_resetprop() {
+            for cand in \\
+              "$(command -v resetprop 2>/dev/null)" \\
+              /data/adb/ksu/bin/resetprop \\
+              /data/adb/ap/bin/resetprop \\
+              /sbin/resetprop \\
+              /debug_ramdisk/resetprop; do
+              if [ -n "$cand" ] && [ -x "$cand" ]; then
+                printf "%s\n" "$cand"
+                return 0
+              fi
+            done
+            if [ -x /data/adb/ksud ]; then
+              printf "%s\n" "/data/adb/ksud resetprop"
+              return 0
+            fi
+            return 1
+          }
+
+          RP_CMD="$(find_resetprop || true)"
+
+          run_rp() {
+            $RP_CMD "$@"
+          }
+
+          # Conditional in-memory resetprop -n (NEVER uses -p): only writes when value actually leaks
+          set_if_diff() {
+            prop="$1"
+            want="$2"
+            only_if_present="${3:-0}"
+            [ -n "$RP_CMD" ] || return 0
+            cur="$(getprop "$prop" 2>/dev/null)"
+            if [ "$only_if_present" = "1" ] && [ -z "$cur" ]; then
+              return 0
+            fi
+            if [ "$cur" != "$want" ]; then
+              run_rp -n "$prop" "$want" >/dev/null 2>&1 || true
+            fi
+          }
+
+          # 1. Android 16/17 safeguard: self-heal /data/property/persistent_properties permissions (must be 0600).
+          HEALED_PERSIST="no"
+          PERSIST_FILE="/data/property/persistent_properties"
+          if [ -f "$PERSIST_FILE" ]; then
+            CUR_MODE="$(stat -c %a "$PERSIST_FILE" 2>/dev/null || toybox stat -c %a "$PERSIST_FILE" 2>/dev/null || true)"
+            if [ -n "$CUR_MODE" ] && [ "$CUR_MODE" != "600" ]; then
+              chmod 0600 "$PERSIST_FILE" 2>/dev/null || true
+              chown 0:0 "$PERSIST_FILE" 2>/dev/null || true
+              chcon u:object_r:property_data_file:s0 "$PERSIST_FILE" 2>/dev/null || true
+              HEALED_PERSIST="yes(${CUR_MODE}->600)"
+            fi
+          fi
+
+          # 2. Conditional verified-boot, lock-state, OEM unlock & crypto property hygiene (post-boot, in-memory only)
+          SDK="$(getprop ro.build.version.sdk 2>/dev/null)"
+          if [ -n "$RP_CMD" ]; then
+            set_if_diff "ro.boot.verifiedbootstate" "green" 0
+            set_if_diff "ro.boot.flash.locked" "1" 0
+            set_if_diff "ro.boot.vbmeta.device_state" "locked" 0
+            set_if_diff "ro.boot.veritymode" "enforcing" 0
+            set_if_diff "ro.crypto.state" "encrypted" 0
+            set_if_diff "ro.oem_unlock_supported" "0" 1
+            set_if_diff "ro.secureboot.devicelock" "1" 1
+            set_if_diff "ro.boot.warranty_bit" "0" 1
+            set_if_diff "ro.warranty_bit" "0" 1
+            set_if_diff "ro.debuggable" "0" 1
+            set_if_diff "ro.secure" "1" 1
+            set_if_diff "service.adb.root" "0" 1
+
+            # Android 16 (API 36) & Android 17 (API 37+): delete sys.oem_unlock_allowed rather than setting it to 0
+            if [ -n "$SDK" ] && [ "$SDK" -ge 36 ] 2>/dev/null; then
+              if [ -n "$(getprop sys.oem_unlock_allowed 2>/dev/null)" ]; then
+                run_rp --delete sys.oem_unlock_allowed >/dev/null 2>&1 || true
+              fi
+            else
+              set_if_diff "sys.oem_unlock_allowed" "0" 1
+            fi
+          fi
+
+          # 3. Bounded wait (max 30s) for decrypted shared storage, then clean leftover detector marker files
+          WAITED=0
+          while [ ! -d "/storage/emulated/0/Android" ] && [ "$WAITED" -lt 30 ]; do
+            sleep 1
+            WAITED=$((WAITED + 1))
+          done
+
+          CLEANED_TRACES=""
+          if [ -d "/storage/emulated/0/Android" ]; then
+            for trace in /storage/emulated/0/..5.u.S; do
+              if [ -e "$trace" ]; then
+                rm -rf "$trace" 2>/dev/null && CLEANED_TRACES="${CLEANED_TRACES} ${trace}"
+              fi
+            done
+          fi
+
+          # 4. Record lightweight run summary inside module dir (never writes to /sdcard)
+          {
+            echo "timestamp=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown)"
+            echo "android_sdk=${SDK:-unknown}"
+            echo "resetprop=${RP_CMD:-MISSING}"
+            echo "healed_persistent_properties=${HEALED_PERSIST}"
+            echo "cleaned_traces=${CLEANED_TRACES:-none}"
+          } > "$STATUS_FILE" 2>/dev/null || true
+          exit 0
+          """)
+
+          action_sh = textwrap.dedent("""\
+          #!/system/bin/sh
+          # Live stealth audit + safe WebUI backend for FinaSU Manager
+          # Supports:
+          #   (default)       human-readable audit output for FinaSU Manager Action button
+          #   --kv            key=value telemetry stream consumed by webroot/index.html
+          #   --reapply       re-run boot-completed.sh (conditional resetprop -n + trace cleanup)
+          #   --heal-persist  force-check & restore 0600 on /data/property/persistent_properties
+          #   --clean-traces  remove leftover /storage/emulated/0/..5.u.S marker if present
+
+          MODDIR="${0%/*}"
+          MODE="${1:-human}"
+
+          find_ksud() {
+            for cand in /data/adb/ksud /data/adb/ksu/bin/ksud "$(command -v ksud 2>/dev/null)"; do
+              if [ -n "$cand" ] && [ -x "$cand" ]; then
+                printf "%s\n" "$cand"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          heal_persist() {
+            pf="/data/property/persistent_properties"
+            if [ ! -f "$pf" ]; then
+              echo "absent"
+              return 0
+            fi
+            pm="$(stat -c %a "$pf" 2>/dev/null || toybox stat -c %a "$pf" 2>/dev/null || echo "?")"
+            if [ "$pm" != "600" ] && [ "$pm" != "?" ]; then
+              chmod 0600 "$pf" 2>/dev/null || true
+              chown 0:0 "$pf" 2>/dev/null || true
+              chcon u:object_r:property_data_file:s0 "$pf" 2>/dev/null || true
+              pm="$(stat -c %a "$pf" 2>/dev/null || echo healed)"
+              echo "healed:${pm}"
+            else
+              echo "ok:${pm}"
+            fi
+          }
+
+          case "$MODE" in
+            --reapply)
+              sh "$MODDIR/boot-completed.sh"
+              echo "Re-applied conditional stealth props & cleanup."
+              exit 0
+              ;;
+            --heal-persist)
+              echo "persistent_properties=$(heal_persist)"
+              exit 0
+              ;;
+            --clean-traces)
+              if [ -e /storage/emulated/0/..5.u.S ]; then
+                rm -rf /storage/emulated/0/..5.u.S 2>/dev/null && echo "Removed /storage/emulated/0/..5.u.S" || echo "Failed to remove marker"
+              else
+                echo "Already clean"
+              fi
+              exit 0
+              ;;
+          esac
+
+          KSUD="$(find_ksud || true)"
+          SDK="$(getprop ro.build.version.sdk 2>/dev/null)"
+          REL="$(getprop ro.build.version.release 2>/dev/null)"
+          UNAME_R="$(uname -r 2>/dev/null)"
+          PROC_VER="$(cat /proc/version 2>/dev/null | tr '\n' ' ' | cut -c1-160)"
+
+          if [ -r /proc/config.gz ]; then
+            CFG_LEAKS="$(zcat /proc/config.gz 2>/dev/null | grep -Ec "CONFIG_(KSU|NOMOUNT)" || true)"
+          else
+            CFG_LEAKS="unreadable"
+          fi
+
+          PERSIST_RES="$(heal_persist)"
+
+          ZYGOTE_NEXT="no"
+          if [ -x /system/bin/zygote_next ] || pidof zygote_next >/dev/null 2>&1; then
+            ZYGOTE_NEXT="yes"
+          fi
+
+          SKIP_MOUNT="no"
+          [ -f "$MODDIR/skip_mount" ] && SKIP_MOUNT="yes"
+
+          # FolkZygisk status via ksud
+          ZYGISK_STATE="unknown"
+          ZYGISK_DETAIL=""
+          if [ -n "$KSUD" ]; then
+            ZOUT="$("$KSUD" zygisk status --json 2>/dev/null || "$KSUD" zygisk status 2>/dev/null || true)"
+            if [ -n "$ZOUT" ]; then
+              ZYGISK_DETAIL="$(printf "%s" "$ZOUT" | tr '\n' ' ' | tr -s ' ' | cut -c1-180)"
+              case "$ZOUT" in
+                *[Ii]njected*|*ACTIVE*|*active*|*enabled*true*) ZYGISK_STATE="injected" ;;
+                *[Dd]isabled*|*[Ss]topped*|*false*) ZYGISK_STATE="disabled" ;;
+                *[Ss]tand*|*[Ee]xternal*) ZYGISK_STATE="external" ;;
+                *) ZYGISK_STATE="reported" ;;
+              esac
+            fi
+          fi
+
+          # Sui live status (ON/OFF reminder)
+          SUI_STATE="off"
+          SUI_DETAIL="not active"
+          if [ -n "$KSUD" ]; then
+            SOUT="$("$KSUD" sui status 2>/dev/null || true)"
+            if [ -n "$SOUT" ]; then
+              SUI_DETAIL="$(printf "%s" "$SOUT" | tr '\n' ' ' | tr -s ' ' | cut -c1-140)"
+              case "$SOUT" in
+                *[Rr]unning*|*[Ee]nabled*|*[Aa]ctive*|*true*) SUI_STATE="on" ;;
+                *[Dd]isabled*|*[Ss]topped*|*false*) SUI_STATE="off" ;;
+              esac
+            fi
+          fi
+          if [ "$SUI_STATE" = "off" ]; then
+            if [ -d /data/adb/modules/finasu-sui ] && [ ! -f /data/adb/modules/finasu-sui/disable ] && [ ! -f /data/adb/modules/finasu-sui/remove ]; then
+              SUI_STATE="on"
+              SUI_DETAIL="finasu-sui active"
+            elif pgrep -f "sui|shizuku" >/dev/null 2>&1; then
+              SUI_STATE="on"
+              SUI_DETAIL="sui/shizuku process running"
+            fi
+          fi
+
+          TRACE_5US="clean"
+          [ -e /storage/emulated/0/..5.u.S ] && TRACE_5US="present"
+
+          CONFLICTS_SUSFS=""
+          CONFLICTS_ZYGISK=""
+          HMA_ACTIVE="no"
+          for mod_dir in /data/adb/modules/*; do
+            [ -d "$mod_dir" ] || continue
+            [ -f "$mod_dir/disable" ] && continue
+            [ -f "$mod_dir/remove" ] && continue
+            mid="$(basename "$mod_dir")"
+            case "$mid" in
+              *brene*|*BRENE*|*susfs4ksu*|*nomount*|*NoMount*)
+                CONFLICTS_SUSFS="${CONFLICTS_SUSFS} ${mid}"
+                ;;
+              *zygisksu*|*ZygiskNext*|*rezygisk*|*ReZygisk*|*neozygisk*|*NeoZygisk*|*brezygisk*|*shamiko*|*Shamiko*|*brewheel*|*BreWheel*|*treatwheel*|*zygisk_assistant*)
+                CONFLICTS_ZYGISK="${CONFLICTS_ZYGISK} ${mid}"
+                ;;
+              *hma*|*HMA*|*hidemyapplist*)
+                HMA_ACTIVE="yes(${mid})"
+                ;;
+            esac
+          done
+          CONFLICTS_SUSFS="$(echo "$CONFLICTS_SUSFS" | xargs 2>/dev/null || echo "$CONFLICTS_SUSFS")"
+          CONFLICTS_ZYGISK="$(echo "$CONFLICTS_ZYGISK" | xargs 2>/dev/null || echo "$CONFLICTS_ZYGISK")"
+
+          LAST_TS="never"
+          if [ -f "$MODDIR/.last_run" ]; then
+            LAST_TS="$(grep -m1 '^timestamp=' "$MODDIR/.last_run" 2>/dev/null | cut -d= -f2-)"
+          fi
+
+          if [ "$MODE" = "--kv" ]; then
+            printf "os_release=%s\n" "${REL:-unknown}"
+            printf "os_sdk=%s\n" "${SDK:-unknown}"
+            printf "uname_r=%s\n" "${UNAME_R:-unknown}"
+            printf "proc_version=%s\n" "${PROC_VER:-unknown}"
+            printf "config_gz_leaks=%s\n" "${CFG_LEAKS}"
+            printf "persist_props=%s\n" "${PERSIST_RES}"
+            printf "zygote_next=%s\n" "${ZYGOTE_NEXT}"
+            printf "skip_mount=%s\n" "${SKIP_MOUNT}"
+            printf "zygisk_state=%s\n" "${ZYGISK_STATE}"
+            printf "zygisk_detail=%s\n" "${ZYGISK_DETAIL}"
+            printf "sui_state=%s\n" "${SUI_STATE}"
+            printf "sui_detail=%s\n" "${SUI_DETAIL}"
+            printf "trace_5us=%s\n" "${TRACE_5US}"
+            printf "conflicts_susfs=%s\n" "${CONFLICTS_SUSFS:-none}"
+            printf "conflicts_zygisk=%s\n" "${CONFLICTS_ZYGISK:-none}"
+            printf "hma_active=%s\n" "${HMA_ACTIVE}"
+            printf "last_run=%s\n" "${LAST_TS:-never}"
+            for p in \\
+              ro.boot.verifiedbootstate \\
+              ro.boot.flash.locked \\
+              ro.boot.vbmeta.device_state \\
+              ro.boot.veritymode \\
+              ro.crypto.state \\
+              ro.oem_unlock_supported \\
+              ro.secureboot.devicelock \\
+              ro.debuggable \\
+              ro.secure \\
+              sys.oem_unlock_allowed; do
+              val="$(getprop "$p" 2>/dev/null)"
+              printf "prop:%s=%s\n" "$p" "${val:-<unset>}"
+            done
+            exit 0
+          fi
+
+          echo "=== Xtinction FinaSU Stealth Audit ==="
+          echo "OS: Android ${REL:-unknown} (API ${SDK:-unknown})"
+          echo "Kernel: ${UNAME_R:-unknown}"
+          echo "Version: ${PROC_VER:-unknown}"
+          echo ""
+          echo "[Kernel & A17 Guards]"
+          echo "  /proc/config.gz KSU/NOMOUNT entries: ${CFG_LEAKS} (want: 0)"
+          echo "  persistent_properties: ${PERSIST_RES} (want: ok:600)"
+          echo "  skip_mount active: ${SKIP_MOUNT} | zygote_next present: ${ZYGOTE_NEXT}"
+          echo ""
+          echo "[FolkZygisk & Sui]"
+          echo "  FolkZygisk: ${ZYGISK_STATE}${ZYGISK_DETAIL:+ (${ZYGISK_DETAIL})}"
+          if [ "$SUI_STATE" = "on" ]; then
+            echo "  Sui: ON (${SUI_DETAIL}) -> Reminder: turn Sui OFF in FinaSU Manager when done using your Shizuku app!"
+          else
+            echo "  Sui: OFF (clean)"
+          fi
+          echo "  HMA-OSS: ${HMA_ACTIVE}"
+          echo ""
+          echo "[Props]"
+          for p in \\
+            ro.boot.verifiedbootstate \\
+            ro.boot.flash.locked \\
+            ro.boot.vbmeta.device_state \\
+            ro.boot.veritymode \\
+            ro.crypto.state \\
+            ro.oem_unlock_supported \\
+            ro.secureboot.devicelock \\
+            ro.debuggable \\
+            ro.secure \\
+            sys.oem_unlock_allowed; do
+            val="$(getprop "$p" 2>/dev/null)"
+            echo "  $p = ${val:-<unset>}"
+          done
+          echo ""
+          echo "[Traces & Conflicts]"
+          echo "  /sdcard/..5.u.S: ${TRACE_5US}"
+          echo "  Overlapping SUSFS/NoMount modules: ${CONFLICTS_SUSFS:-none}"
+          echo "  External Zygisk/hiding modules: ${CONFLICTS_ZYGISK:-none}"
+          if [ -f "$MODDIR/.last_run" ]; then
+            echo ""
+            echo "[Last Boot-Completed Run]"
+            cat "$MODDIR/.last_run"
+          fi
+          """)
+
+          uninstall_sh = textwrap.dedent("""\
+          #!/system/bin/sh
+          MODDIR="${0%/*}"
+          rm -f "$MODDIR/.last_run" 2>/dev/null || true
+          exit 0
+          """)
+
+          webroot_html = textwrap.dedent("""\
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <title>Xtinction FinaSU Stealth</title>
+          <style>
+          :root {
+            --bg: #0e1116; --card: #161b22; --card2: #1c222b; --border: #2a323d;
+            --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+            --ok: #2ea043; --ok-bg: rgba(46,160,67,.16);
+            --warn: #d29922; --warn-bg: rgba(210,153,34,.18);
+            --bad: #f85149; --bad-bg: rgba(248,81,73,.18);
+            --radius: 16px;
+          }
+          @media (prefers-color-scheme: light) {
+            :root {
+              --bg: #f4f6f9; --card: #ffffff; --card2: #eef2f6; --border: #d8dee6;
+              --text: #1f2328; --muted: #59636e; --accent: #0969da;
+              --ok: #1a7f37; --ok-bg: rgba(26,127,55,.12);
+              --warn: #9a6700; --warn-bg: rgba(154,103,0,.13);
+              --bad: #cf222e; --bad-bg: rgba(207,34,46,.12);
+            }
+          }
+          * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+          body {
+            margin: 0; padding: 16px 14px 36px; font-family: system-ui, -apple-system, Roboto, sans-serif;
+            background: var(--bg); color: var(--text); line-height: 1.45;
+          }
+          .wrap { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+          .hero {
+            background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+            padding: 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+          }
+          .hero h1 { margin: 0 0 4px; font-size: 18px; letter-spacing: -.01em; }
+          .sub { color: var(--muted); font-size: 12px; word-break: break-word; }
+          .card {
+            background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+            padding: 14px 16px;
+          }
+          .card-hd { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+          .card-hd h2 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+          .row {
+            display: flex; justify-content: space-between; align-items: center; gap: 10px;
+            padding: 8px 0; border-top: 1px solid var(--border); font-size: 13px;
+          }
+          .row:first-of-type { border-top: none; padding-top: 2px; }
+          .k { color: var(--muted); font-weight: 500; }
+          .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; text-align: right; word-break: break-all; }
+          .pill {
+            display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+            font-size: 11px; font-weight: 700; letter-spacing: .02em; white-space: nowrap;
+          }
+          .ok { color: var(--ok); background: var(--ok-bg); }
+          .warn { color: var(--warn); background: var(--warn-bg); }
+          .bad { color: var(--bad); background: var(--bad-bg); }
+          .btns { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+          button {
+            appearance: none; border: 1px solid var(--border); background: var(--card2); color: var(--text);
+            border-radius: 11px; padding: 9px 13px; font-size: 13px; font-weight: 600; cursor: pointer;
+          }
+          button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+          button:active { opacity: .8; transform: scale(.98); }
+          .banner {
+            padding: 10px 12px; border-radius: 12px; font-size: 12.5px; font-weight: 600; display: none;
+          }
+          .banner.show { display: block; }
+          pre {
+            margin: 8px 0 0; padding: 10px; border-radius: 10px; background: var(--card2);
+            border: 1px solid var(--border); font-size: 11.5px; overflow-x: auto; white-space: pre-wrap;
+            word-break: break-word; color: var(--text);
+          }
+          details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
+          .toast {
+            position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+            background: var(--text); color: var(--bg); padding: 9px 15px; border-radius: 999px;
+            font-size: 12.5px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity .2s;
+            max-width: 90vw; text-align: center;
+          }
+          .toast.show { opacity: 1; }
+          </style>
+          </head>
+          <body>
+          <div class="wrap">
+            <div class="hero">
+              <div>
+                <h1>Xtinction FinaSU Stealth</h1>
+                <div class="sub" id="heroSub">Loading live telemetry...</div>
+              </div>
+              <span class="pill warn" id="overallBadge">SCANNING</span>
+            </div>
+
+            <div class="banner warn" id="suiBanner">
+              Sui is currently ON. Remember to turn Sui OFF in FinaSU Manager once you finish using your Shizuku app.
+            </div>
+            <div class="banner bad" id="conflictBanner"></div>
+
+            <div class="card">
+              <div class="card-hd"><h2>Quick Actions</h2><span class="sub" id="lastRun">Last boot: --</span></div>
+              <div class="btns">
+                <button class="primary" onclick="refreshAll()">Refresh Audit</button>
+                <button onclick="runAction('--reapply')">Re-apply Props</button>
+                <button onclick="runAction('--heal-persist')">Heal A17 0600</button>
+                <button onclick="runAction('--clean-traces')">Clean Traces</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd"><h2>FolkZygisk &amp; Sui</h2><span class="pill warn" id="zygiskPill">--</span></div>
+              <div class="row"><span class="k">FolkZygisk Engine</span><span class="v" id="zygiskVal">--</span></div>
+              <div class="row"><span class="k">Sui (Shizuku API)</span><span class="pill ok" id="suiPill">--</span></div>
+              <div class="row"><span class="k">HMA-OSS Module</span><span class="v" id="hmaVal">--</span></div>
+              <div class="row"><span class="k">Zero-Mount / zygote_next</span><span class="v" id="a17MountVal">--</span></div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd"><h2>Kernel &amp; A16/A17 Guards</h2><span class="pill ok" id="cfgPill">--</span></div>
+              <div class="row"><span class="k">Android OS</span><span class="v" id="osVal">--</span></div>
+              <div class="row"><span class="k">Kernel Release</span><span class="v" id="unameVal">--</span></div>
+              <div class="row"><span class="k">/proc/config.gz Leaks</span><span class="v" id="cfgVal">--</span></div>
+              <div class="row"><span class="k">persistent_properties</span><span class="v" id="persistVal">--</span></div>
+              <div class="row"><span class="k">/sdcard/..5.u.S Trace</span><span class="v" id="traceVal">--</span></div>
+              <div class="row"><span class="k">Overlapping Modules</span><span class="v" id="conflictVal">--</span></div>
+            </div>
+
+            <div class="card">
+              <div class="card-hd"><h2>Verified Boot &amp; Lock Properties</h2><span class="pill ok" id="propsPill">--</span></div>
+              <div id="propsList"></div>
+            </div>
+
+            <div class="card">
+              <details>
+                <summary>Raw Audit Output &amp; /proc/version</summary>
+                <pre id="rawLog">Waiting for audit...</pre>
+              </details>
+            </div>
+          </div>
+          <div class="toast" id="toast"></div>
+          <script>
+          const MOD_ACT = "/data/adb/modules/xtinction_finasu_stealth/action.sh";
+          let cbSeq = 0;
+
+          function showToast(msg) {
+            if (window.ksu && typeof window.ksu.toast === "function") {
+              try { window.ksu.toast(msg); return; } catch (_) {}
+            }
+            const t = document.getElementById("toast");
+            t.textContent = msg;
+            t.classList.add("show");
+            clearTimeout(window._tTimer);
+            window._tTimer = setTimeout(() => t.classList.remove("show"), 2600);
+          }
+
+          function ksuExec(cmd) {
+            return new Promise((resolve) => {
+              if (!window.ksu || typeof window.ksu.exec !== "function") {
+                resolve({ errno: -1, stdout: "", stderr: "KSU WebUI bridge unavailable (open inside FinaSU Manager)" });
+                return;
+              }
+              const cbName = "__xfinasu_cb_" + Date.now() + "_" + (++cbSeq);
+              const timer = setTimeout(() => {
+                delete window[cbName];
+                resolve({ errno: 124, stdout: "", stderr: "Command timed out" });
+              }, 15000);
+              window[cbName] = (errno, stdout, stderr) => {
+                clearTimeout(timer);
+                delete window[cbName];
+                resolve({ errno: Number(errno), stdout: String(stdout || ""), stderr: String(stderr || "") });
+              };
+              try {
+                if (window.ksu.exec.length === 2) {
+                  window.ksu.exec(cmd, cbName);
+                } else {
+                  window.ksu.exec(cmd, "{}", cbName);
+                }
+              } catch (e) {
+                try {
+                  window.ksu.exec(cmd, cbName);
+                } catch (e2) {
+                  clearTimeout(timer);
+                  delete window[cbName];
+                  resolve({ errno: -1, stdout: "", stderr: String(e2) });
+                }
+              }
+            });
+          }
+
+          function setPill(id, text, cls) {
+            const el = document.getElementById(id);
+            el.textContent = text;
+            el.className = "pill " + cls;
+          }
+
+          function expectedProp(name, sdk) {
+            const map = {
+              "ro.boot.verifiedbootstate": ["green"],
+              "ro.boot.flash.locked": ["1"],
+              "ro.boot.vbmeta.device_state": ["locked"],
+              "ro.boot.veritymode": ["enforcing"],
+              "ro.crypto.state": ["encrypted"],
+              "ro.oem_unlock_supported": ["0", "<unset>"],
+              "ro.secureboot.devicelock": ["1", "<unset>"],
+              "ro.debuggable": ["0", "<unset>"],
+              "ro.secure": ["1", "<unset>"],
+              "sys.oem_unlock_allowed": (sdk >= 36 ? ["<unset>"] : ["0", "<unset>"])
+            };
+            return map[name] || [];
+          }
+
+          async function runAction(flag) {
+            showToast("Running " + flag + "...");
+            const r = await ksuExec("sh " + MOD_ACT + " " + flag);
+            showToast((r.stdout || r.stderr || "Done").trim());
+            await refreshAll();
+          }
+
+          async function refreshAll() {
+            const kvRes = await ksuExec("sh " + MOD_ACT + " --kv");
+            const rawRes = await ksuExec("sh " + MOD_ACT);
+            if (kvRes.errno !== 0 && !kvRes.stdout) {
+              document.getElementById("heroSub").textContent = kvRes.stderr || "Unable to query ksu.exec";
+              setPill("overallBadge", "NO BRIDGE", "bad");
+              document.getElementById("rawLog").textContent = kvRes.stderr || "Open from FinaSU Manager -> Modules -> WebUI.";
+              return;
+            }
+            const data = {};
+            const props = [];
+            for (const line of kvRes.stdout.split(/\r?\n/)) {
+              const i = line.indexOf("=");
+              if (i <= 0) continue;
+              const k = line.slice(0, i);
+              const v = line.slice(i + 1);
+              if (k.startsWith("prop:")) props.push([k.slice(5), v]);
+              else data[k] = v;
+            }
+            const sdk = parseInt(data.os_sdk || "0", 10) || 0;
+            let issues = 0, warns = 0;
+
+            document.getElementById("heroSub").textContent =
+              "Android " + (data.os_release || "?") + " (API " + (data.os_sdk || "?") + ") • " + (data.uname_r || "");
+            document.getElementById("lastRun").textContent = "Last boot: " + (data.last_run || "never");
+            document.getElementById("osVal").textContent = "Android " + (data.os_release || "?") + " (API " + (data.os_sdk || "?") + ")";
+            document.getElementById("unameVal").textContent = data.uname_r || "--";
+
+            // Config.gz leaks
+            const leaks = data.config_gz_leaks || "?";
+            document.getElementById("cfgVal").textContent = leaks + " leaked entries";
+            if (leaks === "0") setPill("cfgPill", "CLEAN", "ok");
+            else if (leaks === "unreadable") { setPill("cfgPill", "HIDDEN", "ok"); }
+            else { setPill("cfgPill", leaks + " LEAKS", "bad"); issues++; }
+
+            // Persistent properties 0600
+            const pp = data.persist_props || "?";
+            document.getElementById("persistVal").textContent = pp;
+            if (!pp.startsWith("ok:600") && !pp.startsWith("healed:600") && pp !== "absent") { issues++; }
+
+            // Trace
+            const tr = data.trace_5us || "clean";
+            document.getElementById("traceVal").textContent = tr;
+            if (tr !== "clean") warns++;
+
+            // FolkZygisk & Sui
+            const zs = data.zygisk_state || "unknown";
+            document.getElementById("zygiskVal").textContent = data.zygisk_detail || zs;
+            if (zs === "injected") setPill("zygiskPill", "INJECTED", "ok");
+            else if (zs === "external") { setPill("zygiskPill", "EXTERNAL", "warn"); warns++; }
+            else if (zs === "disabled") { setPill("zygiskPill", "OFF", "warn"); warns++; }
+            else setPill("zygiskPill", zs.toUpperCase(), "warn");
+
+            const suiOn = data.sui_state === "on";
+            setPill("suiPill", suiOn ? "ON (TURN OFF WHEN DONE)" : "OFF (CLEAN)", suiOn ? "warn" : "ok");
+            document.getElementById("suiBanner").classList.toggle("show", suiOn);
+            if (suiOn) warns++;
+
+            document.getElementById("hmaVal").textContent = data.hma_active || "no";
+            document.getElementById("a17MountVal").textContent =
+              "skip_mount=" + (data.skip_mount || "?") + " | zygote_next=" + (data.zygote_next || "no");
+
+            // Conflicts
+            const cSus = data.conflicts_susfs && data.conflicts_susfs !== "none" ? data.conflicts_susfs : "";
+            const cZyg = data.conflicts_zygisk && data.conflicts_zygisk !== "none" ? data.conflicts_zygisk : "";
+            const allConf = [cSus, cZyg].filter(Boolean).join(", ");
+            document.getElementById("conflictVal").textContent = allConf || "none";
+            const cb = document.getElementById("conflictBanner");
+            if (allConf) {
+              cb.textContent = "Conflicting module(s) active: " + allConf + ". Remove to avoid fighting FinaSU / FolkZygisk.";
+              cb.classList.add("show");
+              issues++;
+            } else {
+              cb.classList.remove("show");
+            }
+
+            // Props list
+            const listEl = document.getElementById("propsList");
+            listEl.innerHTML = "";
+            let badProps = 0;
+            for (const [k, v] of props) {
+              const okVals = expectedProp(k, sdk);
+              const isOk = okVals.length === 0 || okVals.includes(v);
+              if (!isOk) badProps++;
+              const row = document.createElement("div");
+              row.className = "row";
+              const kSpan = document.createElement("span");
+              kSpan.className = "k";
+              kSpan.textContent = k;
+              const pill = document.createElement("span");
+              pill.className = "pill " + (isOk ? "ok" : "bad");
+              pill.textContent = v;
+              row.appendChild(kSpan);
+              row.appendChild(pill);
+              listEl.appendChild(row);
+            }
+            if (badProps > 0) {
+              setPill("propsPill", badProps + " LEAKING", "bad");
+              issues += badProps;
+            } else {
+              setPill("propsPill", "ALL CLEAN", "ok");
+            }
+
+            if (issues > 0) setPill("overallBadge", issues + " ISSUE(S)", "bad");
+            else if (warns > 0) setPill("overallBadge", "ATTENTION", "warn");
+            else setPill("overallBadge", "STEALTH OK", "ok");
+
+            document.getElementById("rawLog").textContent =
+              (rawRes.stdout || "") + (data.proc_version ? "\n/proc/version: " + data.proc_version : "");
+          }
+
+          window.addEventListener("DOMContentLoaded", refreshAll);
+          </script>
+          </body>
+          </html>
+          """)
+
+          files = {
+              "module.prop": module_prop,
+              "skip_mount": "",
+              "customize.sh": customize_sh,
+              "boot-completed.sh": boot_completed_sh,
+              "action.sh": action_sh,
+              "uninstall.sh": uninstall_sh,
+              "webroot/index.html": webroot_html,
+          }
+
+          # Verify zero external network references in webroot/index.html (100% offline-safe)
+          assert not re.search(r"https?://", webroot_html, flags=re.IGNORECASE), "ERROR: External URL found in webroot/index.html!"
+
+          for rel, content in files.items():
+              p = stage / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(content, encoding="utf-8", newline="\n")
+              if rel.endswith(".sh"):
+                  p.chmod(0o755)
+                  res = subprocess.run(["sh", "-n", str(p)], capture_output=True, text=True)
+                  assert res.returncode == 0, f"ERROR: sh -n failed on {rel}:\n{res.stderr}"
+                  for ln, line in enumerate(content.splitlines(), 1):
+                      code_part = line.split("#", 1)[0]
+                      assert "resetprop -p" not in code_part and "run_rp -p" not in code_part and "--persistent" not in code_part, (
+                          f"ERROR: Forbidden persistent resetprop flag in {rel}:L{ln}: {line}"
+                      )
+
+          zip_path = out_dir / f"Xtinction-FinaSU-Stealth-Companion-A17-{build_date}.zip"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for rel in sorted(files.keys()):
+                  fp = stage / rel
+                  zi = zipfile.ZipInfo(rel)
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zi.external_attr = (0o100755 if rel.endswith(".sh") else 0o100644) << 16
+                  zf.writestr(zi, fp.read_bytes())
+
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = zf.namelist()
+              for req in ("module.prop", "skip_mount", "customize.sh", "boot-completed.sh", "action.sh", "uninstall.sh", "webroot/index.html"):
+                  assert req in names, f"ERROR: {req} missing from {zip_path.name}!"
+          print(f"Built & verified Android 16/17 FinaSU Stealth Companion ZIP (with WebUI): {zip_path.name} ({zip_path.stat().st_size} bytes)")
+          PYEOF
+          rm -rf /tmp/companion_mod
+          ls -lh "$GITHUB_WORKSPACE/artifact_out"
+
+      - name: Upload Kernel ZIP, Companion Module & FinaSU Manager Bundle
         uses: actions/upload-artifact@v4
         with:
           name: XtinctionKernel-FinaSU-Stealth-Bundle
