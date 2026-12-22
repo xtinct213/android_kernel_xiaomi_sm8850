@@ -2045,7 +2045,7 @@ jobs:
           BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" -print -quit)
           if [ -n "$BUILD_CFG" ]; then
             echo "=== Compiled FinaSU / SuSFS / Stealth flags ==="
-            grep -E '^(# )?CONFIG_(KSU|KSU_DEBUG|KSU_SUSFS_DEBUG|KSU_HOOK_SUSFS_INLINE|KSU_SUSFS|HEADERS_INSTALL|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
+            grep -E '^(# )?CONFIG_(KSU|KSU_DEBUG|KSU_HOOK_SUSFS_INLINE|KSU_SUSFS[A-Z0-9_]*|HEADERS_INSTALL|NOMOUNT|BBG|SECURITY_BASEBAND_GUARD|LSM|IKCONFIG|IKCONFIG_PROC|LOCALVERSION_AUTO)(=| is not set)' "$BUILD_CFG" || true
             if grep -Eq '^CONFIG_(BBG|SECURITY_BASEBAND_GUARD|NOMOUNT|KSU_DEBUG|KSU_SUSFS_DEBUG)=y|^CONFIG_LSM=.*baseband_guard' "$BUILD_CFG"; then
               echo "ERROR: Baseband-Guard, external NoMount, or KSU/SuSFS debug flag leaked into .config!"
               exit 1
@@ -2058,12 +2058,22 @@ jobs:
                 || { echo "ERROR: use_susfs_inline=true requested, but CONFIG_KSU_HOOK_SUSFS_INLINE=y not active in .config!"; exit 1; }
               echo "Verified CONFIG_KSU_HOOK_SUSFS_INLINE=y enabled (zero-kprobe ARM64 direct inline backend)"
             fi
-            # Hard assertions for FolkZygisk-critical SuSFS stealth primitives (maps, mounts, namespace umount)
-            for zflag in CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_TRY_UMOUNT; do
+            # Hard assertions for FolkZygisk-critical SuSFS stealth primitives (maps, mounts, paths, and umount)
+            # Note: SuSFS v2.3.0+ removed CONFIG_KSU_SUSFS_TRY_UMOUNT (FinaSU's native try_umount handles namespace umounting);
+            # assert CONFIG_KSU_SUSFS_TRY_UMOUNT only when an older SuSFS commit declares it, otherwise verify FinaSU native try_umount.
+            for zflag in CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_SUS_PATH; do
               grep -q "^${zflag}=y$" "$BUILD_CFG" \
                 || { echo "ERROR: Required FolkZygisk stealth flag ${zflag}=y missing from .config!"; exit 1; }
             done
-            echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, TRY_UMOUNT"
+            if grep -qx 'CONFIG_KSU_SUSFS_TRY_UMOUNT' /tmp/susfs_active_configs.txt 2>/dev/null; then
+              grep -q '^CONFIG_KSU_SUSFS_TRY_UMOUNT=y$' "$BUILD_CFG" \
+                || { echo "ERROR: Required FolkZygisk stealth flag CONFIG_KSU_SUSFS_TRY_UMOUNT=y missing from .config!"; exit 1; }
+              echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, SUS_PATH, TRY_UMOUNT"
+            else
+              grep -Rql 'try_umount' "$KSU_DIR/kernel" \
+                || { echo "ERROR: Neither CONFIG_KSU_SUSFS_TRY_UMOUNT nor FinaSU native try_umount found!"; exit 1; }
+              echo "Verified FolkZygisk-critical stealth enabled: SUS_MAP, SUS_MOUNT, SUS_PATH + FinaSU native try_umount (SuSFS v2.3.0+)"
+            fi
             if [ "$USE_SUSFS_INLINE" = "true" ] || [ "$REQUIRE_PREINIT" = "true" ]; then
               UAPI_HDR=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/usr/include/linux/types.h" -print -quit 2>/dev/null || true)
               [ -n "$UAPI_HDR" ] || { echo "ERROR: Target UAPI headers (usr/include/linux/types.h) missing; FinaSU preinit was not built!"; exit 1; }
@@ -2081,7 +2091,8 @@ jobs:
           fi
 
           # 8. Strict SuSFS Kconfig parity audit (including HAS_MAGIC_MOUNT)
-          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" -print -quit)
+          SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/kernel_source/include/linux/susfs.h" -print -quit)
+          [ -n "$SUSFS_H" ] || SUSFS_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/linux/susfs.h" -print -quit)
           SUSFS_VER="latest"
           if [ -n "$SUSFS_H" ]; then
             SUSFS_VER=$(grep -m1 -oP 'SUSFS_VERSION\s+"\K[^"]+' "$SUSFS_H" || echo "latest")
