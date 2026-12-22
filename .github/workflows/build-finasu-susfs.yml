@@ -618,13 +618,29 @@ jobs:
             (yes || true) | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           fi
 
-          # Create Gradle 9.x-compatible init script that prepends direct Google Android Maven + Google's Maven Central mirror
-          # ahead of repo.maven.apache.org & plugins.gradle.org in both pluginManagement and dependencyResolutionManagement
+          # Create Gradle 9.x-compatible init script that rewrites repo.maven.apache.org / repo1.maven.org IN-PLACE
+          # to Google's Maven Central mirror so JitPack (com.github.*) never trips on HTTP 429 before reaching jitpack.io,
+          # and prepends Google mirrors ahead of gradlePluginPortal() (which otherwise 303-redirects to repo.maven.apache.org).
+          # When -Dci.mavenCentralFallback=true is passed on retries, Maven Central is appended LAST (after jitpack.io).
           cat << 'GROOVYEOF' > /tmp/priv_keys/ci-mirrors.gradle
           import java.net.URI
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
 
           def googleAndroidUrl = "https://dl.google.com/dl/android/maven2/"
           def googleCentralMirrorUrl = "https://maven-central.storage-download.googleapis.com/maven2/"
+          def mavenCentralOriginUrl = "https://repo.maven.apache.org/maven2/"
+          def allowCentralFallback = System.getProperty("ci.mavenCentralFallback", "false").toBoolean()
+
+          def rewriteCentralRepo = { repo ->
+              if (repo instanceof MavenArtifactRepository && repo.name != "MavenCentralLastResort") {
+                  def rawUrl = repo.url?.toString() ?: ""
+                  def lowUrl = rawUrl.toLowerCase()
+                  if (lowUrl.contains("repo.maven.apache.org") || lowUrl.contains("repo1.maven.org")) {
+                      repo.url = URI.create(googleCentralMirrorUrl)
+                      println("ci-mirrors: redirected ${repo.name} (${rawUrl}) -> ${googleCentralMirrorUrl}")
+                  }
+              }
+          }
 
           def prependMirrors = { repoHandler ->
               if (repoHandler.findByName("GoogleAndroidDirect") == null) {
@@ -645,17 +661,37 @@ jobs:
               }
           }
 
+          def appendCentralLastResort = { repoHandler ->
+              if (allowCentralFallback && repoHandler.findByName("MavenCentralLastResort") == null) {
+                  repoHandler.maven {
+                      name = "MavenCentralLastResort"
+                      url = URI.create(mavenCentralOriginUrl)
+                  }
+              }
+          }
+
           gradle.beforeSettings { settings ->
-              prependMirrors(settings.pluginManagement.repositories)
+              settings.pluginManagement.repositories.all { repo -> rewriteCentralRepo(repo) }
               try {
-                  prependMirrors(settings.dependencyResolutionManagement.repositories)
+                  settings.dependencyResolutionManagement.repositories.all { repo -> rewriteCentralRepo(repo) }
               } catch (Throwable ignored) {}
           }
 
           gradle.settingsEvaluated { settings ->
+              settings.pluginManagement.repositories.toList().each { repo -> rewriteCentralRepo(repo) }
               prependMirrors(settings.pluginManagement.repositories)
+              appendCentralLastResort(settings.pluginManagement.repositories)
               try {
-                  prependMirrors(settings.dependencyResolutionManagement.repositories)
+                  def depRepos = settings.dependencyResolutionManagement.repositories
+                  depRepos.toList().each { repo -> rewriteCentralRepo(repo) }
+                  appendCentralLastResort(depRepos)
+              } catch (Throwable ignored) {}
+          }
+
+          gradle.allprojects { proj ->
+              proj.buildscript.repositories.all { repo -> rewriteCentralRepo(repo) }
+              try {
+                  proj.repositories.all { repo -> rewriteCentralRepo(repo) }
               } catch (Throwable ignored) {}
           }
           GROOVYEOF
@@ -672,6 +708,7 @@ jobs:
             "https://dl.google.com/dl/android/maven2/com/android/application/com.android.application.gradle.plugin/${AGP_VER}/com.android.application.gradle.plugin-${AGP_VER}.pom" \
             "https://maven.google.com/com/android/application/com.android.application.gradle.plugin/${AGP_VER}/com.android.application.gradle.plugin-${AGP_VER}.pom" \
             "https://maven-central.storage-download.googleapis.com/maven2/org/jetbrains/kotlin/kotlin-stdlib/maven-metadata.xml" \
+            "https://jitpack.io/com/github/topjohnwu/libsu/core/6.0.0/core-6.0.0.pom" \
             "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/maven-metadata.xml"; do
             HTTP_CODE=$(curl -sS -L -I --max-time 15 -o /dev/null -w "%{http_code}" "$probe_url" || echo "curl_err")
             echo "  HTTP $HTTP_CODE <- $probe_url"
@@ -683,16 +720,16 @@ jobs:
             EXTRA_ARGS=""
             ATTEMPT_OPTS="$BASE_GRADLE_OPTS"
             if [ "$attempt" -eq 1 ]; then
-              echo "Gradle attempt 1: dual-stack + Google Maven Central mirror init script"
+              echo "Gradle attempt 1: dual-stack + Google Maven Central mirror replacing repo.maven.apache.org in-place (JitPack-safe)"
             elif [ "$attempt" -eq 2 ]; then
-              echo "Gradle attempt 2: forcing IPv4 + Google mirror + clearing stale modules-2 cache"
+              echo "Gradle attempt 2: forcing IPv4 + Google mirror + Maven Central last-resort fallback (after JitPack) + clearing stale modules-2 cache"
               rm -rf "$HOME/.gradle/caches/modules-2"
-              ATTEMPT_OPTS="$BASE_GRADLE_OPTS -Djava.net.preferIPv4Stack=true"
+              ATTEMPT_OPTS="$BASE_GRADLE_OPTS -Djava.net.preferIPv4Stack=true -Dci.mavenCentralFallback=true"
               EXTRA_ARGS="--refresh-dependencies --stacktrace"
             else
-              echo "Gradle attempt 3: dual-stack without mirror init script + verbose HTTP diagnostics"
+              echo "Gradle attempt 3: dual-stack + Google mirror + Maven Central last-resort fallback + verbose HTTP diagnostics"
               rm -rf "$HOME/.gradle/caches/modules-2"
-              INIT_ARGS=""
+              ATTEMPT_OPTS="$BASE_GRADLE_OPTS -Dci.mavenCentralFallback=true"
               EXTRA_ARGS="--refresh-dependencies --stacktrace --info"
             fi
 
@@ -706,7 +743,7 @@ jobs:
                 break
               else
                 echo "=== Gradle attempt 3 HTTP / resolution diagnostic lines ==="
-                grep -Ei 'HTTP|status code|403|429|404|502|503|SSL|PKIX|Could not resolve|Could not GET|Could not HEAD|Resource missing|Exception:' /tmp/priv_keys/gradle_attempt3.log | tail -n 80 || true
+                grep -Ei 'HTTP|status code|403|429|404|502|503|SSL|PKIX|Could not resolve|Could not GET|Could not HEAD|Resource missing|Exception:|ci-mirrors:' /tmp/priv_keys/gradle_attempt3.log | tail -n 80 || true
                 echo "=== Gradle attempt 3 tail ==="
                 tail -n 60 /tmp/priv_keys/gradle_attempt3.log || true
                 echo "ERROR: Gradle build failed after 3 attempts"
