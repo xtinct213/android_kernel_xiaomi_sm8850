@@ -83,7 +83,7 @@ env:
 jobs:
   build-kernel:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - name: Free up runner disk space
         run: |
@@ -157,26 +157,90 @@ jobs:
                           return hit
               return None
 
+          def resolve_commit_meta(ref_str):
+              if not ref_str:
+                  return ("", "")
+              try:
+                  c = fetch_json(f"https://api.github.com/repos/{repo}/commits/{urllib.parse.quote(ref_str)}")
+                  sha = c.get("sha", "")
+                  date = (c.get("commit") or {}).get("committer", {}).get("date", "")
+                  return (sha, date)
+              except Exception:
+                  return ("", "")
+
+          def pick_release(tag_hint=""):
+              rel = None
+              if tag_hint:
+                  try:
+                      rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag_hint)}")
+                  except Exception:
+                      rel = None
+              if rel is None:
+                  try:
+                      rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest")
+                  except Exception as e:
+                      print(f"Warning: /releases/latest failed ({e}); trying /releases?per_page=5")
+                      rels = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=5")
+                      assert rels, f"ERROR: No releases found in {repo}"
+                      rel = rels[0]
+              return rel
+
+          def ci_is_strictly_newer(rel_sha, rel_date, ci_sha, ci_date):
+              if not rel_sha:
+                  return True
+              if ci_sha == rel_sha:
+                  return False
+              try:
+                  cmp_res = fetch_json(f"https://api.github.com/repos/{repo}/compare/{rel_sha}...{ci_sha}")
+                  status = cmp_res.get("status", "")
+                  ahead_by = int(cmp_res.get("ahead_by", 0) or 0)
+                  behind_by = int(cmp_res.get("behind_by", 0) or 0)
+                  print(f"Compare latest release ({rel_sha[:7]}) vs CI ({ci_sha[:7]}): status={status}, ahead_by={ahead_by}, behind_by={behind_by}")
+                  if status == "ahead" and ahead_by > 0:
+                      return True
+                  if status in ("behind", "identical"):
+                      return False
+                  if ahead_by > 0 and behind_by == 0:
+                      return True
+              except Exception as e:
+                  print(f"Warning: GitHub compare API failed ({e}); falling back to commit date comparison")
+              if ci_date and rel_date:
+                  return ci_date > rel_date
+              return True
+
           apk_path = out_dir / "official_manager.apk"
           ksud_path = out_dir / "ci_libksud.so"
           target_ref = ""
           source_label = ""
           apk_name = ""
 
-          # 1. Try latest successful master/main CI run (via GitHub Actions API + nightly.link)
+          # Pre-fetch latest Release metadata so channel=ci never silently downgrades behind a newer official Release
+          latest_rel = None
+          latest_rel_tag = ""
+          latest_rel_sha = ""
+          latest_rel_date = ""
+          if not pinned:
+              try:
+                  latest_rel = pick_release()
+                  latest_rel_tag = latest_rel.get("tag_name", "")
+                  latest_rel_sha, latest_rel_date = resolve_commit_meta(latest_rel_tag)
+                  print(f"Latest official FinaSU Release: {latest_rel_tag} ({latest_rel_sha[:7] or 'unknown'} @ {latest_rel_date or 'unknown'})")
+              except Exception as e:
+                  print(f"::warning::Could not pre-fetch latest FinaSU Release metadata ({e})")
+
+          # 1. Try latest successful default-branch CI run across ALL trigger events (not just push),
+          #    but only adopt a CI artifact if its commit is strictly ahead of the latest official Release.
           if channel == "ci" and not pinned:
               try:
                   repo_info = fetch_json(f"https://api.github.com/repos/{repo}")
                   default_branch = repo_info.get("default_branch", "master")
                   runs = fetch_json(
-                      f"https://api.github.com/repos/{repo}/actions/runs?branch={urllib.parse.quote(default_branch)}&status=success&event=push&per_page=15"
+                      f"https://api.github.com/repos/{repo}/actions/runs?branch={urllib.parse.quote(default_branch)}&status=success&per_page=30"
                   ).get("workflow_runs", [])
-                  if not runs:
-                      runs = fetch_json(
-                          f"https://api.github.com/repos/{repo}/actions/runs?branch={urllib.parse.quote(default_branch)}&status=success&per_page=15"
-                      ).get("workflow_runs", [])
 
                   for run in runs:
+                      ci_sha = run.get("head_sha", "")
+                      ci_date = (run.get("head_commit") or {}).get("timestamp") or run.get("created_at", "")
                       arts = [
                           a for a in fetch_json(run["artifacts_url"]).get("artifacts", [])
                           if not a.get("expired")
@@ -195,48 +259,45 @@ jobs:
                       if not chosen:
                           continue
 
+                      if latest_rel_sha and not ci_is_strictly_newer(latest_rel_sha, latest_rel_date, ci_sha, ci_date):
+                          print(
+                              f"Newest passing CI artifact run #{run['run_number']} ({ci_sha[:7]}) is not ahead of "
+                              f"official Release {latest_rel_tag} ({latest_rel_sha[:7]}); preferring Release {latest_rel_tag}."
+                          )
+                          break
+
                       art_zip = out_dir / "ci_artifact.zip"
                       nl_url = f"https://nightly.link/{repo}/actions/artifacts/{chosen['id']}.zip"
-                      print(f"Downloading FinaSU CI artifact '{chosen['name']}' from run #{run['run_number']} ({run['head_sha'][:7]})...")
-                      download(nl_url, art_zip)
+                      print(f"Downloading FinaSU CI artifact '{chosen['name']}' from run #{run['run_number']} ({ci_sha[:7]})...")
+                      try:
+                          download(nl_url, art_zip)
+                          with zipfile.ZipFile(art_zip, "r") as zf:
+                              hit = extract_from_zip(zf, want_elf=build_priv)
+                      except Exception as dl_err:
+                          print(f"::warning::Failed downloading/reading CI artifact '{chosen['name']}' from run #{run['run_number']} ({dl_err}); trying next run")
+                          continue
 
-                      with zipfile.ZipFile(art_zip, "r") as zf:
-                          hit = extract_from_zip(zf, want_elf=build_priv)
                       if hit:
                           kind, fname, payload = hit
                           if kind == "apk":
                               apk_path.write_bytes(payload)
                               apk_name = fname
-                              target_ref = run["head_sha"]
-                              source_label = f"ci-{run['head_sha'][:7]}"
+                              target_ref = ci_sha
+                              source_label = f"ci-{ci_sha[:7]}"
                               print(f"Resolved CI Manager APK: {apk_name} locked to commit {target_ref}")
                               break
                           elif kind == "ksud":
                               ksud_path.write_bytes(payload)
-                              target_ref = run["head_sha"]
-                              source_label = f"ci-{run['head_sha'][:7]}"
+                              target_ref = ci_sha
+                              source_label = f"ci-{ci_sha[:7]}"
                               print(f"Resolved CI ksud ELF ({len(payload)}B) locked to commit {target_ref}")
                               break
               except Exception as e:
                   print(f"::warning::FinaSU CI artifact fetch failed ({e}); falling back to latest official Release")
 
-          # 2. Release channel, pinned ref, or fallback when CI artifacts are unavailable
+          # 2. Release channel, pinned ref, or official Release when newer than / equal to latest passing CI run
           if not apk_path.exists() and not ksud_path.exists():
-              rel = None
-              try:
-                  if pinned:
-                      try:
-                          rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(pinned)}")
-                      except Exception:
-                          rel = None
-                  if rel is None:
-                      rel = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest")
-              except Exception as e:
-                  print(f"Warning: /releases/latest failed ({e}); trying /releases?per_page=5")
-                  rels = fetch_json(f"https://api.github.com/repos/{repo}/releases?per_page=5")
-                  assert rels, f"ERROR: No releases found in {repo}"
-                  rel = rels[0]
-
+              rel = pick_release(pinned) if pinned or latest_rel is None else latest_rel
               tag_name = rel.get("tag_name", "")
               apks = [a for a in rel.get("assets", []) if a["name"].lower().endswith(".apk")]
               apk_asset = None
@@ -1960,20 +2021,12 @@ jobs:
                 || { echo "ERROR: use_susfs_inline=true requested, but CONFIG_KSU_HOOK_SUSFS_INLINE=y not active in .config!"; exit 1; }
               echo "Verified CONFIG_KSU_HOOK_SUSFS_INLINE=y enabled (zero-kprobe ARM64 direct inline backend)"
             fi
-            # Hard assertions for FolkZygisk-critical SuSFS primitives that still exist upstream.
-            # SUS_MAP + SUS_MOUNT are required. TRY_UMOUNT lost its Kconfig gate in SuSFS 2.4.0
-            # (umount-for-zygote is now unconditional), so only assert it when this SuSFS version still defines it.
-            for zflag in CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_MOUNT; do
+            # Hard assertions for FolkZygisk-critical SuSFS stealth primitives (maps, mounts, namespace umount)
+            for zflag in CONFIG_KSU_SUSFS_SUS_MAP CONFIG_KSU_SUSFS_SUS_MOUNT CONFIG_KSU_SUSFS_TRY_UMOUNT; do
               grep -q "^${zflag}=y$" "$BUILD_CFG" \
                 || { echo "ERROR: Required FolkZygisk stealth flag ${zflag}=y missing from .config!"; exit 1; }
             done
-            if grep -qx 'CONFIG_KSU_SUSFS_TRY_UMOUNT' /tmp/susfs_active_configs.txt 2>/dev/null; then
-              grep -q '^CONFIG_KSU_SUSFS_TRY_UMOUNT=y$' "$BUILD_CFG" \
-                || { echo "ERROR: Required FolkZygisk stealth flag CONFIG_KSU_SUSFS_TRY_UMOUNT=y missing from .config!"; exit 1; }
-              echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, TRY_UMOUNT"
-            else
-              echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT (TRY_UMOUNT has no Kconfig gate in this SuSFS version; umount-for-zygote is unconditional)"
-            fi
+            echo "Verified FolkZygisk-critical SuSFS flags enabled: SUS_MAP, SUS_MOUNT, TRY_UMOUNT"
             if [ "$USE_SUSFS_INLINE" = "true" ] || [ "$REQUIRE_PREINIT" = "true" ]; then
               UAPI_HDR=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/usr/include/linux/types.h" -print -quit 2>/dev/null || true)
               [ -n "$UAPI_HDR" ] || { echo "ERROR: Target UAPI headers (usr/include/linux/types.h) missing; FinaSU preinit was not built!"; exit 1; }
