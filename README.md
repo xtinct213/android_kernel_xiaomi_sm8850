@@ -33,7 +33,7 @@ Custom Linux **6.12.69** (Android 16 GKI) kernel fork for the **Xiaomi 17 Pro Ma
 Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
 - `XtinctionKernel-BakaSU-*-NoMount-*.zip` — Flashable **AnyKernel3** kernel archive
 - `BakaSU-Private-*-arm64-v8a.apk` — Matching **SysHelper** Manager APK
-- `NoMount-v2.3.1-*.zip` — Matching **NoMount** companion module archive
+- `NoMount-.zip` — Matching **NoMount** companion module archive
 
 ---
 
