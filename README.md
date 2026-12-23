@@ -42,7 +42,7 @@ Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
 Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
 * `XtinctionKernel-BakaSU-*-NoMount-*.zip` — AnyKernel3 flashable kernel ZIP
 * `BakaSU-Private-*-arm64-v8a.apk` — Matching **SysHelper** Manager APK
-* `NoMount-v2.3.1-*.zip` — Matching NoMount metamodule ZIP
+* `NoMount-*.zip` — Matching NoMount metamodule ZIP
 
 ## FinaSU Stealth Build (`build-finasu-stealth-v14.yml`)
 
