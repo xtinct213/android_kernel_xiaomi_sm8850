@@ -972,6 +972,39 @@ jobs:
                   if old_susfs_sha:
                       break
 
+          url_skip_re = re.compile(
+              r"(?:https?://|git://|ssh://|git@|github\.com|gitlab\.com|\.git\b|raw\.githubusercontent)",
+              re.IGNORECASE,
+          )
+          dq_str_re = re.compile(r'(")((?:\\.|[^"\\\n])*)(")')
+          sq_str_re = re.compile(r"(')((?:\\.|[^'\\\n])*)(')")
+          sh_var_re = re.compile(r"\b(?:LOCALVERSION|EXTRAVERSION|KERNEL_NAME|KERNEL_RELEASE|BRAND)\w*=")
+
+          def replace_bakasu_branding_safe(text, file_path):
+              hits = []
+              out_lines = []
+              def _sub_q(m):
+                  q, body = m.group(1), m.group(2)
+                  if "BakaSU" not in body or "/" in body or "://" in body or ".git" in body:
+                      return m.group(0)
+                  return f"{q}{body.replace('BakaSU', 'FinaSU')}{q}"
+              for lineno, line in enumerate(text.splitlines(keepends=True), 1):
+                  if "BakaSU" not in line:
+                      out_lines.append(line)
+                      continue
+                  stripped = line.lstrip()
+                  if (stripped.startswith(("//", "#")) and "LOCALVERSION" not in line) or url_skip_re.search(line):
+                      out_lines.append(line)
+                      continue
+                  new_line = dq_str_re.sub(_sub_q, line)
+                  new_line = sq_str_re.sub(_sub_q, new_line)
+                  if new_line == line and file_path.suffix == ".sh" and sh_var_re.search(line):
+                      new_line = line.replace("BakaSU", "FinaSU")
+                  if new_line != line:
+                      hits.append(f"  {file_path}:L{lineno}: {line.strip()} -> {new_line.strip()}")
+                  out_lines.append(new_line)
+              return "".join(out_lines), hits
+
           for p in ci_root.rglob("*"):
               if p.is_file() and p.suffix in {".json", ".rs", ".toml", ".sh"}:
                   orig = p.read_text(encoding="utf-8", errors="replace")
@@ -979,8 +1012,11 @@ jobs:
                   if old_susfs_sha and old_susfs_sha != latest_susfs_sha:
                       updated = re.sub(rf"\b{re.escape(old_susfs_sha)}\b", latest_susfs_sha, updated)
                   updated = updated.replace("Kokuban-SilverWolf", "XtinctionKernel")
-                  updated = updated.replace("KokubanKernel@BakaSU", "XtinctionKernel")
+                  updated = updated.replace("KokubanKernel@BakaSU", "XtinctionKernel-FinaSU")
                   updated = updated.replace("KokubanKernel", "XtinctionKernel")
+                  updated, brand_hits = replace_bakasu_branding_safe(updated, p)
+                  for h in brand_hits:
+                      print(f"[branding] {h}")
                   if updated != orig:
                       p.write_text(updated, encoding="utf-8")
 
@@ -1742,7 +1778,7 @@ jobs:
                   continue
               mt = mk.read_text(encoding="utf-8", errors="replace")
               new_mt = mt.replace("--dirty", "").replace("-dirty", "")
-              new_mt = new_mt.replace("KokubanKernel@BakaSU", "XtinctionKernel").replace("KokubanKernel", "XtinctionKernel")
+              new_mt = new_mt.replace("KokubanKernel@BakaSU", "XtinctionKernel-FinaSU").replace("KokubanKernel", "XtinctionKernel")
 
               # Normalize $(srctree)/$(src) -> $(src) (fixes tools/, -I includes, git -C, wildcards under O=out)
               n_src = new_mt.count("$(srctree)/$(src)") + new_mt.count("${srctree}/${src}")
@@ -1766,6 +1802,33 @@ jobs:
                           f"patch_finasu_and_susfs: fixed O=out Kbuild paths in {mk} "
                           f"(srctree/src={n_src}, tool_scripts={n_tool})"
                       )
+
+          # 4c. Rename BakaSU -> FinaSU in kernel release / localversion sources (preserves XtinctionKernel prefix & lowercase bakasu refs)
+          brand_candidates = []
+          for pat in ("localversion*", "build.config*"):
+              brand_candidates.extend(sorted(srctree.glob(pat)))
+          for rel in ("Makefile", "arch/arm64/configs/gki_defconfig", "scripts/setlocalversion"):
+              cand = srctree / rel
+              if cand.is_file():
+                  brand_candidates.append(cand)
+          seen_bc = set()
+          for bc in brand_candidates:
+              if not bc.is_file() or bc in seen_bc:
+                  continue
+              seen_bc.add(bc)
+              b_orig = bc.read_text(encoding="utf-8", errors="replace")
+              b_new = b_orig.replace("Kokuban-SilverWolf", "XtinctionKernel").replace("KokubanKernel@BakaSU", "XtinctionKernel-FinaSU").replace("KokubanKernel", "XtinctionKernel")
+              if "BakaSU" in b_new:
+                  new_lines = []
+                  for bline in b_new.splitlines(keepends=True):
+                      if "BakaSU" in bline and not re.search(r"https?://|github\.com|gitlab\.com|\.git\b", bline, flags=re.IGNORECASE):
+                          new_lines.append(bline.replace("BakaSU", "FinaSU"))
+                      else:
+                          new_lines.append(bline)
+                  b_new = "".join(new_lines)
+              if b_new != b_orig:
+                  bc.write_text(b_new, encoding="utf-8")
+                  print(f"patch_finasu_and_susfs: updated kernel branding (BakaSU -> FinaSU) in {bc.relative_to(srctree)}")
 
           # 5. Diagnostic summary of inline ksu_handle_* hooks & early pre-flight of check_susfs_inline.sh
           hook_files = ("fs/exec.c", "fs/open.c", "fs/stat.c", "kernel/reboot.c", "kernel/sys.c", "fs/read_write.c", "drivers/input/input.c")
@@ -1803,6 +1866,11 @@ jobs:
           # Force stock AOSP build identity in /proc/version regardless of CI wrapper overrides
           override export KBUILD_BUILD_USER := build-user
           override export KBUILD_BUILD_HOST := build-host
+
+          # Rename BakaSU -> FinaSU if LOCALVERSION is injected by CI wrapper
+          ifneq ($(findstring BakaSU,$(LOCALVERSION)),)
+          override export LOCALVERSION := $(subst BakaSU,FinaSU,$(LOCALVERSION))
+          endif
 
           # Ensure sanitized arm64 UAPI headers are installed to $(objtree)/usr/include before drivers/kernelsu compiles (enables FinaSU preinit)
           ifeq ($(KBUILD_EXTMOD),)
@@ -2033,13 +2101,23 @@ jobs:
             echo "Verified kernel/config_data.gz is VINTF-valid with ZERO CONFIG_KSU/CONFIG_NOMOUNT entries"
           fi
 
-          # 7. Verify stock AOSP build identity, zero BBG/debug, Magic Mount flag, & SUSFS Inline active
+          # 7. Verify stock AOSP build identity, UTS_RELEASE branding (FinaSU, not BakaSU), zero BBG/debug, Magic Mount flag, & SUSFS Inline active
           COMPILE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/compile.h" -print -quit)
           if [ -n "$COMPILE_H" ]; then
             grep -Eq 'LINUX_COMPILE_BY[[:space:]]+"build-user"' "$COMPILE_H" && \
             grep -Eq 'LINUX_COMPILE_HOST[[:space:]]+"build-host"' "$COMPILE_H" \
               || { echo "ERROR: Kernel build identity is not build-user@build-host!"; exit 1; }
             echo "Verified stock AOSP build identity: build-user@build-host"
+          fi
+
+          UTSRELEASE_H=$(find "$GITHUB_WORKSPACE/kokuban-work" -path "*/include/generated/utsrelease.h" -print -quit)
+          if [ -n "$UTSRELEASE_H" ]; then
+            UTS_REL=$(sed -n 's/.*UTS_RELEASE[[:space:]]*"\([^"]*\)".*/\1/p' "$UTSRELEASE_H")
+            echo "Compiled UTS_RELEASE (uname -r): ${UTS_REL:-unknown}"
+            if printf '%s' "$UTS_REL" | grep -q 'BakaSU'; then
+              echo "ERROR: 'BakaSU' still found in compiled UTS_RELEASE ($UTS_REL)!"
+              exit 1
+            fi
           fi
 
           BUILD_CFG=$(find "$GITHUB_WORKSPACE/kokuban-work" -type f -name ".config" -print -quit)
