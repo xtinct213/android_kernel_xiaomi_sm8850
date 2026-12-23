@@ -44,9 +44,7 @@ Each workflow run uploads **`XtinctionKernel-BakaSU-Bundle`** containing:
 * `BakaSU-Private-*-arm64-v8a.apk` — Matching **SysHelper** Manager APK
 * `NoMount-*.zip` — Matching NoMount metamodule ZIP
 
-## FinaSU Stealth Build (`build-finasu-stealth-v14.yml`)
-
-
+## FinaSU Stealth Build
 
 In addition to the BakaSU build in this repository, an automated GitHub Actions workflow is included to compile a stealth-hardened **SM8850 (6.12 GKI)** kernel with **FinaSU**, **SuSFS Inline**, **Folk-Mount (Magic Mount)**, and a matching **Private Manager APK**
 
