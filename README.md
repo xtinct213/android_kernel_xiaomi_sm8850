@@ -52,10 +52,19 @@ In addition to the BakaSU build in this repository, an automated GitHub Actions 
 > **Disclaimer:** Flashing custom kernels carries inherent risk. Always keep a full backup of your stock partitions before flashing.
 
 ## Credits & License
-
-- Upstream SM8850 / GKI source: [YuzakiKokuban/android_kernel_xiaomi_sm8850](https://github.com/YuzakiKokuban/android_kernel_xiaomi_sm8850) & [cctv18/android_gki_kernel_common](https://github.com/cctv18/android_gki_kernel_common)
-- CI Orchestration & Components: [Kokuban_Kernel_CI_Center](https://github.com/YuzakiKokuban/Kokuban_Kernel_CI_Center), [BakaSU](https://github.com/Baka-SU/BakaSU), [SuSFS](https://gitlab.com/simonpunk/susfs4ksu), and [NoMount](https://github.com/maxsteeel/nomount)
-- Distributed under the **GNU General Public License v2.0** (see `COPYING`)
+- Upstream SM8850 / GKI source: YuzakiKokuban/android_kernel_xiaomi_sm8850 & cctv18/android_gki_kernel_common
+- CI Orchestration & Root / Stealth Components: Kokuban_Kernel_CI_Center, Baka-SU/BakaSU (formerly ReSukiSU), LyraVoid/FinaSU, simonpunk/susfs4ksu (SuSFS & SUSFS Inline hooks), and maxsteeel/nomount (NoMount)
+- Magic Mount & Folk-Mount: LyraVoid/FinaSU (built-in Folk-Mount engine), 5ec1cff/KernelSU (original KernelSU Magic Mount implementation), and topjohnwu/Magisk (original Magic Mount, magiskpolicy, and module concept)
+- FinaSU Core & Upstream Credits:
+  - tiann/KernelSU (upstream kernel-based root solution)
+  - PerformanC/ReZygisk (FolkZygisk is adapted from ReZygisk)
+  - RikkaApps/Sui & RikkaApps/Shizuku-API (built-in Shizuku API backend and client library)
+  - Rouyashiki/YukiSU (dynamic manager reference; formerly Anatdx/YukiSU)
+  - LyraVoid/FolkPatch (theme format and design reference)
+  - MMRLApp/MMRL (module repository format reference)
+- License:
+  - Kernel source (and FinaSU/NoMount `kernel/` directories) is distributed under the GNU General Public License v2.0 (see COPYING); FinaSU `uapi/` headers carry the Linux-syscall-note
+  - FinaSU userspace/manager (`ksud`, Manager APK) and NoMount userspace are licensed under GPL-3.0; upstream ReZygisk (FolkZygisk base) is licensed under AGPL-3.0
 
 ---
 
